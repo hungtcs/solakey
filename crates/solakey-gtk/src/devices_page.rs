@@ -1,8 +1,10 @@
 //! Page 1: Device Card List (GNOME / libadwaita card grid).
 
+use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, FlowBox, Image, Label, Orientation, ScrolledWindow, SelectionMode,
+    Align, Box as GtkBox, Button, FlowBox, Image, Label, MenuButton, Orientation, ScrolledWindow,
+    SelectionMode,
 };
 use libadwaita as adw;
 use solakey_core::domain::EngineSnapshot;
@@ -25,6 +27,17 @@ impl DevicesPage {
         let header = adw::HeaderBar::new();
         let title = adw::WindowTitle::new("SolaKey", "蓝牙语音遥控器控制台");
         header.set_title_widget(Some(&title));
+
+        // Primary GNOME menu (Autostart toggle + Quit)
+        let menu = gio::Menu::new();
+        menu.append(Some("开机自动启动（后台运行）"), Some("app.toggle-autostart"));
+        menu.append(Some("退出 SolaKey"), Some("app.quit"));
+        let menu_btn = MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .menu_model(&menu)
+            .tooltip_text("主菜单")
+            .build();
+        header.pack_end(&menu_btn);
 
         // Scrolled container with centered AdwClamp
         let scroll = ScrolledWindow::new();

@@ -11,8 +11,11 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+dirs.workspace = true
 gtk4.workspace = true
+ksni.workspace = true
 libadwaita.workspace = true
+notify-rust.workspace = true
 solakey-core = { path = "../solakey-core" }
 tokio.workspace = true
 tracing.workspace = true

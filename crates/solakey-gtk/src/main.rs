@@ -3,24 +3,30 @@ mod button_editor;
 mod detail_page;
 mod devices_page;
 mod key_recorder;
+mod notify;
 mod profile_dialog;
 mod remote_canvas;
+mod tray;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use clap::Parser;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
-use solakey_core::domain::{AppConfig, EngineEvent};
+use solakey_core::domain::{AppConfig, EngineCommand, EngineEvent};
 use solakey_core::platform::linux::{LinuxEngineSession, start_linux_engine};
-use tracing::error;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::detail_page::DetailPage;
 use crate::devices_page::DevicesPage;
+use crate::tray::{TrayAction, TrayController, TrayState};
 
 const APP_ID: &str = "io.github.hungtcs.SolaKey";
 
@@ -30,6 +36,36 @@ struct Args {
     /// Start minimized in the background without presenting the main window
     #[arg(long)]
     minimized: bool,
+}
+
+fn autostart_desktop_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("autostart").join("solakey.desktop"))
+}
+
+fn is_autostart_enabled() -> bool {
+    autostart_desktop_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+fn set_autostart_enabled(enable: bool) -> anyhow::Result<()> {
+    let Some(path) = autostart_desktop_path() else {
+        anyhow::bail!("cannot resolve autostart directory");
+    };
+    if enable {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let exe = std::env::current_exe()?;
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=SolaKey\nComment=Bluetooth Voice Remote Controller\nExec={} --minimized\nIcon=io.github.hungtcs.SolaKey\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            exe.display()
+        );
+        fs::write(&path, content)?;
+        info!("Enabled autostart: {}", path.display());
+    } else if path.exists() {
+        fs::remove_file(&path)?;
+        info!("Disabled autostart: {}", path.display());
+    }
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -54,18 +90,76 @@ fn main() -> anyhow::Result<()> {
     let session_holder: Rc<RefCell<Option<LinuxEngineSession>>> =
         Rc::new(RefCell::new(Some(session)));
 
+    // Spawn SNI system tray icon (silently degrades if no AppIndicator watcher is present)
+    let init_cfg = engine_handle.config();
+    let init_profiles: Vec<String> = init_cfg.profiles.iter().map(|p| p.name.clone()).collect();
+    let (tray_ctrl, tray_rx) = TrayController::spawn(TrayState::from_snapshot(
+        &engine_handle.snapshot(),
+        init_profiles,
+    ));
+    let tray_ctrl = Rc::new(tray_ctrl);
+    let tray_rx_holder: Rc<RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<TrayAction>>>> =
+        Rc::new(RefCell::new(Some(tray_rx)));
+
     let app = adw::Application::builder().application_id(APP_ID).build();
+
+    // Keep GTK alive when window is hidden to background; dropped only on explicit Quit.
+    let hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>> = Rc::new(RefCell::new(None));
+    let main_window_ref: Rc<RefCell<Option<adw::ApplicationWindow>>> = Rc::new(RefCell::new(None));
+
+    // Action: app.quit (from menu, tray, or Ctrl+Q)
+    let quit_action = gio::SimpleAction::new("quit", None);
+    {
+        let app_ref = app.clone();
+        let hold_ref = hold_guard.clone();
+        let win_ref = main_window_ref.clone();
+        quit_action.connect_activate(move |_, _| {
+            hold_ref.borrow_mut().take();
+            if let Some(w) = win_ref.borrow_mut().take() {
+                w.destroy();
+            }
+            app_ref.quit();
+        });
+    }
+    app.add_action(&quit_action);
+    app.set_accels_for_action("app.quit", &["<Primary>q"]);
+
+    // Stateful Action: app.toggle-autostart
+    let autostart_action =
+        gio::SimpleAction::new_stateful("toggle-autostart", None, &is_autostart_enabled().to_variant());
+    autostart_action.connect_activate(|action, _| {
+        let current = action
+            .state()
+            .and_then(|s| s.get::<bool>())
+            .unwrap_or(false);
+        let next = !current;
+        if let Err(e) = set_autostart_enabled(next) {
+            error!("Failed to toggle autostart: {e}");
+        } else {
+            action.set_state(&next.to_variant());
+        }
+    });
+    app.add_action(&autostart_action);
 
     let start_minimized = args.minimized;
     {
         let engine = engine_handle.clone();
         let cfg_path = config_path.clone();
         let rt_h = rt_handle.clone();
+        let tray_c = tray_ctrl.clone();
+        let tray_rx_h = tray_rx_holder.clone();
+        let hold_ref = hold_guard.clone();
+        let win_ref = main_window_ref.clone();
+
         app.connect_activate(move |app| {
-            if let Some(win) = app.active_window() {
+            if let Some(win) = win_ref.borrow().as_ref() {
+                win.set_visible(true);
                 win.present();
                 return;
             }
+
+            // Hold application so hiding the window keeps background remapping & virtual mic alive
+            *hold_ref.borrow_mut() = Some(app.hold());
 
             let nav_view = adw::NavigationView::new();
 
@@ -85,18 +179,30 @@ fn main() -> anyhow::Result<()> {
             devices_page.update_from_snapshot(&snap);
             detail_page.update_from_snapshot(&snap);
 
-            // Minimum window size prevents home cards and 3-column remote stage from clipping
             let window = adw::ApplicationWindow::builder()
                 .application(app)
                 .title("SolaKey")
-                .default_width(920)
+                .default_width(940)
                 .default_height(720)
                 .width_request(680)
                 .height_request(600)
                 .content(&nav_view)
                 .build();
 
-            // Compact breakpoint for narrower windows (680..=820px)
+            // Close button hides to background instead of quitting
+            let notified_bg = Rc::new(Cell::new(false));
+            {
+                let notified_bg = notified_bg.clone();
+                window.connect_close_request(move |win| {
+                    win.set_visible(false);
+                    if !notified_bg.replace(true) {
+                        notify::notify_minimized_to_background();
+                    }
+                    glib::Propagation::Stop
+                });
+            }
+
+            // Responsive compact breakpoint for narrower windows (680..=820px)
             let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
                 adw::BreakpointConditionLengthType::MaxWidth,
                 820.0,
@@ -112,11 +218,55 @@ fn main() -> anyhow::Result<()> {
             }
             window.add_breakpoint(bp);
 
+            *win_ref.borrow_mut() = Some(window.clone());
+
+            // Bridge SNI tray actions onto GTK main loop
+            if let Some(mut trx) = tray_rx_h.borrow_mut().take() {
+                let app_for_tray = app.clone();
+                let win_for_tray = window.clone();
+                let eng_for_tray = engine.clone();
+                let path_for_tray = cfg_path.clone();
+                let rt_for_tray = rt_h.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    while let Some(action) = trx.recv().await {
+                        match action {
+                            TrayAction::ShowWindow => {
+                                win_for_tray.set_visible(true);
+                                win_for_tray.present();
+                            }
+                            TrayAction::SwitchProfile(name) => {
+                                let mut cfg = eng_for_tray.config();
+                                if cfg.active_profile != name {
+                                    cfg.active_profile = name;
+                                    let eng = eng_for_tray.clone();
+                                    let p = path_for_tray.clone();
+                                    rt_for_tray.spawn(async move {
+                                        let _ = eng.save_and_reload_config(&p, cfg).await;
+                                    });
+                                }
+                            }
+                            TrayAction::ToggleMic => {
+                                let want = !eng_for_tray.snapshot().mic_active;
+                                let eng = eng_for_tray.clone();
+                                rt_for_tray.spawn(async move {
+                                    let _ = eng.send_command(EngineCommand::SetMicActive(want)).await;
+                                });
+                            }
+                            TrayAction::Quit => {
+                                app_for_tray.activate_action("quit", None);
+                            }
+                        }
+                    }
+                });
+            }
+
             // Subscribe to live core EngineEvents on GTK's main loop
             let mut rx = engine.subscribe();
             let eng_loop = engine.clone();
             let dev_p = devices_page.clone();
             let det_p = detail_page.clone();
+            let tray_loop = tray_c.clone();
+            let last_notified_profile = Rc::new(RefCell::new(snap.active_profile.clone()));
             glib::MainContext::default().spawn_local(async move {
                 loop {
                     match rx.recv().await {
@@ -128,17 +278,50 @@ fn main() -> anyhow::Result<()> {
                             | EngineEvent::BatteryUpdated(_)
                             | EngineEvent::MicStateChanged { .. } => {
                                 let s = eng_loop.snapshot();
+                                let profiles: Vec<String> = eng_loop
+                                    .config()
+                                    .profiles
+                                    .into_iter()
+                                    .map(|p| p.name)
+                                    .collect();
                                 dev_p.update_from_snapshot(&s);
                                 det_p.update_from_snapshot(&s);
+                                tray_loop.update(TrayState::from_snapshot(&s, profiles));
                             }
                             EngineEvent::ButtonActivity { button, pressed } => {
                                 det_p.set_button_pressed(button, pressed);
                             }
-                            EngineEvent::ProfileChanged(_) | EngineEvent::ConfigUpdated => {
+                            EngineEvent::ProfileChanged(name) => {
                                 let s = eng_loop.snapshot();
+                                let profiles: Vec<String> = eng_loop
+                                    .config()
+                                    .profiles
+                                    .into_iter()
+                                    .map(|p| p.name)
+                                    .collect();
                                 dev_p.update_from_snapshot(&s);
                                 det_p.update_from_snapshot(&s);
                                 det_p.refresh_overview();
+                                tray_loop.update(TrayState::from_snapshot(&s, profiles));
+
+                                let mut prev = last_notified_profile.borrow_mut();
+                                if *prev != name {
+                                    *prev = name.clone();
+                                    notify::notify_profile_switched(&name);
+                                }
+                            }
+                            EngineEvent::ConfigUpdated => {
+                                let s = eng_loop.snapshot();
+                                let profiles: Vec<String> = eng_loop
+                                    .config()
+                                    .profiles
+                                    .into_iter()
+                                    .map(|p| p.name)
+                                    .collect();
+                                dev_p.update_from_snapshot(&s);
+                                det_p.update_from_snapshot(&s);
+                                det_p.refresh_overview();
+                                tray_loop.update(TrayState::from_snapshot(&s, profiles));
                             }
                             EngineEvent::AudioLevelUpdated(level) => {
                                 det_p.update_audio_level(level);
@@ -162,6 +345,7 @@ fn main() -> anyhow::Result<()> {
 
     let exit_code = app.run_with_args::<&str>(&[]);
 
+    tray_ctrl.shutdown();
     if let Some(sess) = session_holder.borrow_mut().take() {
         rt.block_on(sess.shutdown());
     }

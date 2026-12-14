@@ -1,0 +1,167 @@
+name: Release Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-deb-arch:
+    name: Build .deb & .pkg.tar.zst (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve package version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${{ inputs.version || '0.1.0' }}"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libpipewire-0.3-dev \
+            libdbus-1-dev \
+            libclang-dev \
+            clang
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p solakey-gtk
+
+      - name: Install nFPM (Go packager)
+        uses: goreleaser/install-action@v2
+        with:
+          distribution: nfpm
+          version: latest
+
+      - name: Package .deb and Arch .pkg.tar.zst with nFPM
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCH: amd64
+        run: |
+          mkdir -p dist
+          nfpm pkg --config packaging/nfpm.yaml --packager deb --target dist/
+          nfpm pkg --config packaging/nfpm.yaml --packager archlinux --target dist/
+
+      - name: Upload deb & archlinux artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: packages-deb-arch
+          path: dist/*
+
+  package-rpm:
+    name: Build .rpm (Fedora)
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:42
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve package version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${{ inputs.version || '0.1.0' }}"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Fedora native build dependencies
+        run: |
+          dnf install -y \
+            gcc \
+            clang \
+            clang-devel \
+            pkgconf-pkg-config \
+            gtk4-devel \
+            libadwaita-devel \
+            pipewire-devel \
+            dbus-devel \
+            curl \
+            tar
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p solakey-gtk
+
+      - name: Install nFPM (Go packager)
+        uses: goreleaser/install-action@v2
+        with:
+          distribution: nfpm
+          version: latest
+
+      - name: Package .rpm with nFPM
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCH: amd64
+        run: |
+          mkdir -p dist
+          nfpm pkg --config packaging/nfpm.yaml --packager rpm --target dist/
+
+      - name: Upload rpm artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: packages-rpm
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [package-deb-arch, package-rpm]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all built packages
+        uses: actions/download-artifact@v6
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: dist/*

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=SolaKey
+GenericName=Bluetooth Voice Remote Controller
+Comment=Remap Bluetooth ATVV voice remotes and expose them as a PipeWire virtual microphone
+Exec=solakey
+Icon=io.github.hungtcs.SolaKey
+Terminal=false
+Categories=Utility;AudioVideo;HardwareSettings;
+Keywords=remote;bluetooth;chromecast;voice;microphone;remap;wayland;
+StartupNotify=true
+StartupWMClass=io.github.hungtcs.SolaKey
