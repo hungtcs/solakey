@@ -3,6 +3,7 @@ mod button_editor;
 mod detail_page;
 mod devices_page;
 mod key_recorder;
+mod model_dialog;
 mod notify;
 mod profile_dialog;
 mod remote_canvas;
@@ -164,14 +165,47 @@ fn main() -> anyhow::Result<()> {
             let nav_view = adw::NavigationView::new();
 
             let detail_page = DetailPage::new(engine.clone(), cfg_path.clone(), rt_h.clone());
+            let devices_page_holder: Rc<RefCell<Option<DevicesPage>>> = Rc::new(RefCell::new(None));
             let devices_page = {
                 let nv = nav_view.clone();
                 let dp = detail_page.clone();
-                DevicesPage::new(move || {
-                    dp.refresh_overview();
-                    nv.push(&dp.nav_page);
-                })
+                let app_ref = app.clone();
+                DevicesPage::new(
+                    move || {
+                        dp.refresh_overview();
+                        nv.push(&dp.nav_page);
+                    },
+                    move || {
+                        app_ref.activate_action("open-models", None);
+                    },
+                )
             };
+            *devices_page_holder.borrow_mut() = Some(devices_page.clone());
+
+            // Register app.open-models action (from menu or first-run banner)
+            let open_models_action = gio::SimpleAction::new("open-models", None);
+            {
+                let win_ref = win_ref.clone();
+                let eng_ref = engine.clone();
+                let rt_ref = rt_h.clone();
+                let dp_holder = devices_page_holder.clone();
+                open_models_action.connect_activate(move |_, _| {
+                    if let Some(win) = win_ref.borrow().as_ref() {
+                        let dp_h = dp_holder.clone();
+                        model_dialog::open_model_manager(
+                            win,
+                            eng_ref.clone(),
+                            rt_ref.clone(),
+                            move || {
+                                if let Some(dp) = dp_h.borrow().as_ref() {
+                                    dp.refresh_model_banner();
+                                }
+                            },
+                        );
+                    }
+                });
+            }
+            app.add_action(&open_models_action);
 
             nav_view.add(&devices_page.nav_page);
 

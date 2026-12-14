@@ -21,11 +21,14 @@ gi.require_version("IBus", "1.0")
 gi.require_version("GLib", "2.0")
 from gi.repository import GLib, GObject, IBus  # noqa: E402
 
-logging.basicConfig(
-    filename="/tmp/solakey-ibus.log",
-    level=logging.INFO,
-    format="%(asctime)s %(message)s",
-)
+if os.environ.get("SOLAKEY_IBUS_DEBUG"):
+    logging.basicConfig(
+        filename="/tmp/solakey-ibus.log",
+        level=logging.INFO,
+        format="%(asctime)s %(message)s",
+    )
+else:
+    logging.disable(logging.CRITICAL)
 
 ENGINE_NAME = "solakey"
 COMPONENT_NAME = "io.github.hungtcs.SolaKey.IBus"

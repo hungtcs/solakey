@@ -58,6 +58,11 @@ overrides:
       - libpipewire-0.3-0
       - libdbus-1-3
       - bluez
+      - ibus
+      - python3-gi
+      - gir1.2-ibus-1.0
+      - curl
+      - bzip2
   rpm:
     depends:
       - gtk4
@@ -65,6 +70,10 @@ overrides:
       - pipewire-libs
       - dbus-libs
       - bluez
+      - ibus
+      - python3-gobject
+      - curl
+      - bzip2
   archlinux:
     depends:
       - gtk4
@@ -72,3 +81,7 @@ overrides:
       - pipewire
       - dbus
       - bluez
+      - ibus
+      - python-gobject
+      - curl
+      - bzip2

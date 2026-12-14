@@ -63,10 +63,14 @@ impl SenseVoiceRecognizer {
         })
     }
 
+    /// Default directory where downloaded local models are stored (`~/.local/share/solakey/models`).
+    pub fn default_models_root() -> Option<PathBuf> {
+        dirs::data_local_dir().map(|d| d.join("solakey").join("models"))
+    }
+
     /// Auto-discover an installed SenseVoice model directory under `~/.local/share/solakey/models/`.
     pub fn discover_default_model_dir() -> Option<PathBuf> {
-        let data_dir = dirs::data_local_dir()?;
-        let models_root = data_dir.join("solakey").join("models");
+        let models_root = Self::default_models_root()?;
         let entries = std::fs::read_dir(&models_root).ok()?;
         for entry in entries.flatten() {
             let p = entry.path();

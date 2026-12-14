@@ -1,7 +1,7 @@
 //! SNI (StatusNotifierItem) system tray icon for GNOME AppIndicator & other Linux desktops.
 
 use ksni::menu::{CheckmarkItem, StandardItem};
-use ksni::{MenuItem, ToolTip, Tray, TrayService};
+use ksni::{Icon, MenuItem, ToolTip, Tray, TrayService};
 use solakey_core::domain::EngineSnapshot;
 use tokio::sync::mpsc;
 
@@ -57,13 +57,14 @@ impl Tray for SolaKeyTray {
     }
 
     fn icon_name(&self) -> String {
-        if self.state.mic_active {
-            "microphone-sensitivity-high-symbolic".into()
-        } else if self.state.connected {
-            "audio-input-microphone-symbolic".into()
-        } else {
-            "microphone-sensitivity-muted-symbolic".into()
-        }
+        String::new()
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        vec![
+            render_remote_tray_icon(32, self.state.connected, self.state.mic_active),
+            render_remote_tray_icon(64, self.state.connected, self.state.mic_active),
+        ]
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -80,7 +81,7 @@ impl Tray for SolaKeyTray {
             .map(|b| format!(" · 电量 {b}%"))
             .unwrap_or_default();
         ToolTip {
-            icon_name: self.icon_name(),
+            icon_name: "io.github.hungtcs.SolaKey".into(),
             icon_pixmap: Vec::new(),
             title: format!("SolaKey ({status}{bat})"),
             description: format!("当前方案：{}", self.state.active_profile),
@@ -203,5 +204,95 @@ impl TrayController {
 
     pub fn shutdown(&self) {
         self.handle.shutdown();
+    }
+}
+
+/// Signed distance to an axis-aligned rounded box centered at `(cx, cy)` with half-extents `(hx, hy)` and corner radius `r`.
+fn sd_rounded_box(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (x - cx).abs() - (hx - r);
+    let qy = (y - cy).abs() - (hy - r);
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - r
+}
+
+/// Render a bold, full-sized pure-white GNOME symbolic remote icon (ARGB32).
+/// Sized to match standard GNOME top-bar symbolic icons (~94% height, ~68% width).
+fn render_remote_tray_icon(size: i32, connected: bool, mic_active: bool) -> Icon {
+    let w = size as usize;
+    let h = size as usize;
+    let s = size as f32;
+    let aa = 1.0 / s;
+    let mut data = vec![0u8; w * h * 4];
+
+    let base_alpha: f32 = if connected || mic_active { 1.0 } else { 0.48 };
+    let (cx, hx, corner_r) = if mic_active {
+        (0.35f32, 0.27f32, 0.14f32)
+    } else {
+        (0.50f32, 0.34f32, 0.20f32)
+    };
+    let cy = 0.50f32;
+    let hy = 0.47f32;
+
+    for py in 0..h {
+        for px in 0..w {
+            let x = (px as f32 + 0.5) / s;
+            let y = (py as f32 + 0.5) / s;
+
+            // Bold rounded-rectangle remote body filling almost the full height & substantial width
+            let d_body = sd_rounded_box(x, y, cx, cy, hx, hy, corner_r);
+            let mut cov = (0.5 - d_body / aa).clamp(0.0, 1.0);
+
+            // Cut out top D-pad ring groove (leaves a crisp solid center OK dot)
+            let dpad_y = 0.31f32;
+            let ring_r = if mic_active { 0.135 } else { 0.165 };
+            let ring_half_w = if mic_active { 0.036 } else { 0.044 };
+            let d_dpad = ((x - cx).powi(2) + (y - dpad_y).powi(2)).sqrt();
+            let d_ring = (d_dpad - ring_r).abs() - ring_half_w;
+            let ring_cut = (0.5 - d_ring / aa).clamp(0.0, 1.0);
+            cov *= 1.0 - ring_cut;
+
+            // Cut out 2x2 bold circular button holes below D-pad
+            let bx_off = if mic_active { 0.105 } else { 0.13 };
+            let hole_r = if mic_active { 0.056 } else { 0.068 };
+            let holes = [
+                (cx - bx_off, 0.60, hole_r),
+                (cx + bx_off, 0.60, hole_r),
+                (cx - bx_off, 0.78, hole_r),
+                (cx + bx_off, 0.78, hole_r),
+            ];
+            for (hx_p, hy_p, hr) in holes {
+                let dh = ((x - hx_p).powi(2) + (y - hy_p).powi(2)).sqrt() - hr;
+                let cut = (0.5 - dh / aa).clamp(0.0, 1.0);
+                cov *= 1.0 - cut;
+            }
+
+            // When mic is actively streaming, draw two bold pure-white sound wave arcs on the right
+            if mic_active && x > cx + hx + 0.03 {
+                let wx = x - (cx + 0.16);
+                let wy = y - 0.50;
+                let dw = (wx * wx + wy * wy).sqrt();
+                if wy.abs() <= dw * 0.74 {
+                    let w1 = (0.5 - ((dw - 0.25).abs() - 0.042) / aa).clamp(0.0, 1.0);
+                    let w2 = (0.5 - ((dw - 0.40).abs() - 0.042) / aa).clamp(0.0, 1.0);
+                    cov = cov.max(w1).max(w2);
+                }
+            }
+
+            if cov > 0.02 {
+                let idx = (py * w + px) * 4;
+                let a = (cov * base_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                data[idx] = a;
+                data[idx + 1] = 255;
+                data[idx + 2] = 255;
+                data[idx + 3] = 255;
+            }
+        }
+    }
+
+    Icon {
+        width: size,
+        height: size,
+        data,
     }
 }

@@ -100,17 +100,17 @@ pub struct EngineRuntimeInputs {
 
 /// Spawn the platform-agnostic core engine loop on the current Tokio runtime.
 pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
-    let EngineRuntimeInputs {
-        config: initial_config,
-        virtual_mic_name,
-        key_emitter,
-        audio_pipeline,
-        mic_control,
-        recognizer,
-        text_injector,
-        mut input_rx,
-        mut voice_rx,
-    } = inputs;
+        let EngineRuntimeInputs {
+            config: initial_config,
+            virtual_mic_name,
+            key_emitter,
+            audio_pipeline,
+            mic_control,
+            mut recognizer,
+            text_injector,
+            mut input_rx,
+            mut voice_rx,
+        } = inputs;
 
     let initial_snapshot = EngineSnapshot {
         active_profile: initial_config.active_profile.clone(),
@@ -682,6 +682,35 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                 &snapshot,
                                 &event_tx,
                             ).await;
+                        }
+                        EngineCommand::ReloadAsr => {
+                            let asr_cfg = config.read().unwrap().asr.clone();
+                            let model_dir = asr_cfg
+                                .model_dir
+                                .as_deref()
+                                .map(std::path::PathBuf::from)
+                                .or_else(crate::asr::SenseVoiceRecognizer::discover_default_model_dir);
+                            match model_dir {
+                                Some(dir) => match crate::asr::SenseVoiceRecognizer::load(
+                                    &dir,
+                                    &asr_cfg.language,
+                                    asr_cfg.num_threads,
+                                ) {
+                                    Ok(r) => {
+                                        recognizer = Some(Arc::new(r));
+                                        info!("Hot-reloaded local SenseVoice model from {}", dir.display());
+                                    }
+                                    Err(e) => {
+                                        warn!("ReloadAsr failed: {e}");
+                                        let _ = event_tx.send(EngineEvent::Error(format!(
+                                            "加载本地语音模型失败: {e}"
+                                        )));
+                                    }
+                                },
+                                None => {
+                                    warn!("ReloadAsr: no model found");
+                                }
+                            }
                         }
                         EngineCommand::Shutdown => {
                             info!("SolaKey engine shutting down");

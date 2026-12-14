@@ -71,5 +71,6 @@ pub enum EngineCommand {
     ReloadConfig(AppConfig),
     SwitchProfile(String),
     SetMicActive(bool),
+    ReloadAsr,
     Shutdown,
 }

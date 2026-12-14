@@ -14,6 +14,7 @@ use crate::remote_canvas::RemoteCanvas;
 #[derive(Clone)]
 pub struct DevicesPage {
     pub nav_page: adw::NavigationPage,
+    model_banner: adw::Banner,
     thumb_canvas: RemoteCanvas,
     device_name_label: Label,
     status_badge: Label,
@@ -23,13 +24,17 @@ pub struct DevicesPage {
 }
 
 impl DevicesPage {
-    pub fn new<F: Fn() + 'static>(on_open_device: F) -> Self {
+    pub fn new<F: Fn() + 'static, M: Fn() + 'static>(
+        on_open_device: F,
+        on_open_models: M,
+    ) -> Self {
         let header = adw::HeaderBar::new();
         let title = adw::WindowTitle::new("SolaKey", "蓝牙语音遥控器控制台");
         header.set_title_widget(Some(&title));
 
-        // Primary GNOME menu (Autostart toggle + Quit)
+        // Primary GNOME menu (Model Manager + Autostart toggle + Quit)
         let menu = gio::Menu::new();
+        menu.append(Some("本地语音模型管理…"), Some("app.open-models"));
         menu.append(Some("开机自动启动（后台运行）"), Some("app.toggle-autostart"));
         menu.append(Some("退出 SolaKey"), Some("app.quit"));
         let menu_btn = MenuButton::builder()
@@ -38,6 +43,14 @@ impl DevicesPage {
             .tooltip_text("主菜单")
             .build();
         header.pack_end(&menu_btn);
+
+        // First-run guidance banner shown only when no local SenseVoice model is installed
+        let model_banner = adw::Banner::builder()
+            .title("尚未下载本地离线语音模型（SenseVoice-Small），下载后可开启实时语音输入")
+            .button_label("立即下载")
+            .revealed(solakey_core::asr::SenseVoiceRecognizer::discover_default_model_dir().is_none())
+            .build();
+        model_banner.connect_button_clicked(move |_| on_open_models());
 
         // Scrolled container with centered AdwClamp
         let scroll = ScrolledWindow::new();
@@ -174,6 +187,7 @@ impl DevicesPage {
 
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
+        toolbar.add_top_bar(&model_banner);
         toolbar.set_content(Some(&scroll));
 
         let nav_page = adw::NavigationPage::builder()
@@ -184,6 +198,7 @@ impl DevicesPage {
 
         Self {
             nav_page,
+            model_banner,
             thumb_canvas,
             device_name_label,
             status_badge,
@@ -191,6 +206,12 @@ impl DevicesPage {
             profile_label,
             mic_label,
         }
+    }
+
+    pub fn refresh_model_banner(&self) {
+        let missing =
+            solakey_core::asr::SenseVoiceRecognizer::discover_default_model_dir().is_none();
+        self.model_banner.set_revealed(missing);
     }
 
     pub fn update_from_snapshot(&self, snap: &EngineSnapshot) {

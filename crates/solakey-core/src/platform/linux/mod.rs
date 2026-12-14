@@ -186,8 +186,8 @@ pub async fn start_linux_engine(config: AppConfig) -> Result<LinuxEngineSession>
         None
     };
 
-    // 6. Native IBus text injector for VoiceDictate
-    let text_injector: Option<Arc<dyn TextInjector>> = if recognizer.is_some() {
+    // 6. Native IBus text injector for VoiceDictate (ready even if model is downloaded later)
+    let text_injector: Option<Arc<dyn TextInjector>> = if config.asr.enabled {
         match IbusTextInjector::start_or_connect() {
             Ok(inj) => Some(Arc::new(inj)),
             Err(e) => {

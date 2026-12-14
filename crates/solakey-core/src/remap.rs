@@ -28,11 +28,16 @@ enum ActiveHold {
     Dictate,
 }
 
+const REPEAT_INITIAL_DELAY: Duration = Duration::from_millis(380);
+const REPEAT_INTERVAL: Duration = Duration::from_millis(55);
+
 #[derive(Debug, Clone)]
 struct PressedState {
     pressed_at: Instant,
     long_press_fired: bool,
     hold: Option<ActiveHold>,
+    repeat_combo: Option<KeyCombo>,
+    next_repeat_at: Option<Instant>,
 }
 
 /// Tracks button press/release timing and produces `RemapEffect`s.
@@ -70,6 +75,8 @@ impl ButtonRemapper {
 
         let mut effects = Vec::new();
         let mut hold = None;
+        let mut repeat_combo = None;
+        let mut next_repeat_at = None;
 
         // Hold-type actions take effect immediately on press.
         match &binding.click {
@@ -90,6 +97,12 @@ impl ButtonRemapper {
                 effects.push(RemapEffect::StartDictation(submit.clone()));
                 hold = Some(ActiveHold::Dictate);
             }
+            Action::TapKey { combo } if binding.long_press.is_none() => {
+                // No long-press configured -> fire immediately AND enable keyboard-style auto-repeat while held!
+                effects.push(RemapEffect::TapKey(combo.clone()));
+                repeat_combo = Some(combo.clone());
+                next_repeat_at = Some(now + REPEAT_INITIAL_DELAY);
+            }
             _ if binding.long_press.is_none() => {
                 // No long-press configured -> fire click action immediately for zero latency!
                 Self::push_instant_action(&binding.click, &mut effects);
@@ -105,6 +118,8 @@ impl ButtonRemapper {
                 pressed_at: now,
                 long_press_fired: false,
                 hold,
+                repeat_combo,
+                next_repeat_at,
             },
         );
 
@@ -156,11 +171,22 @@ impl ButtonRemapper {
         effects
     }
 
-    /// Periodic tick so long-press fires as soon as the threshold elapses without waiting for release.
+    /// Periodic tick for long-press firing and keyboard-style auto-repeat on held TapKey buttons.
     pub fn tick(&mut self, profile: &Profile, now: Instant) -> Vec<(RemoteButton, RemapEffect)> {
         let mut out = Vec::new();
         for (&button, state) in self.pressed.iter_mut() {
-            if state.hold.is_some() || state.long_press_fired {
+            if state.hold.is_some() {
+                continue;
+            }
+            // Keyboard-style auto-repeat for TapKey when no long_press is configured
+            if let (Some(combo), Some(next_at)) = (&state.repeat_combo, state.next_repeat_at) {
+                if now >= next_at {
+                    out.push((button, RemapEffect::TapKey(combo.clone())));
+                    state.next_repeat_at = Some(now + REPEAT_INTERVAL);
+                }
+                continue;
+            }
+            if state.long_press_fired {
                 continue;
             }
             if now.duration_since(state.pressed_at) >= self.long_press_threshold {
@@ -321,5 +347,49 @@ mod tests {
         ))));
         assert!(released.contains(&RemapEffect::CloseMic));
         assert!(remapper.release_all().is_empty());
+    }
+
+    #[test]
+    fn tap_key_auto_repeats_when_no_long_press() {
+        let mut profile = Profile {
+            name: "Test".into(),
+            bindings: Default::default(),
+        };
+        profile.set_binding(
+            RemoteButton::Back,
+            ButtonBinding::click_only(Action::TapKey {
+                combo: KeyCombo::single(LogicalKey::Backspace),
+            }),
+        );
+
+        let mut remapper = ButtonRemapper::new(Duration::from_millis(450));
+        let t0 = Instant::now();
+
+        // Immediate first fire on press
+        assert_eq!(
+            remapper.on_press(RemoteButton::Back, &profile, t0),
+            vec![RemapEffect::TapKey(KeyCombo::single(LogicalKey::Backspace))]
+        );
+        // Before initial delay (380ms): no repeat
+        assert!(remapper.tick(&profile, t0 + Duration::from_millis(200)).is_empty());
+        // At 400ms: first repeat fires
+        assert_eq!(
+            remapper.tick(&profile, t0 + Duration::from_millis(400)),
+            vec![(
+                RemoteButton::Back,
+                RemapEffect::TapKey(KeyCombo::single(LogicalKey::Backspace))
+            )]
+        );
+        // After another 60ms: second repeat fires
+        assert_eq!(
+            remapper.tick(&profile, t0 + Duration::from_millis(460)),
+            vec![(
+                RemoteButton::Back,
+                RemapEffect::TapKey(KeyCombo::single(LogicalKey::Backspace))
+            )]
+        );
+        // Release stops repeats
+        assert!(remapper.on_release(RemoteButton::Back, &profile, t0 + Duration::from_millis(480)).is_empty());
+        assert!(remapper.tick(&profile, t0 + Duration::from_millis(600)).is_empty());
     }
 }

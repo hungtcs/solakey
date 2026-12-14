@@ -11,8 +11,8 @@ use std::f64::consts::PI;
 use gtk4::cairo;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DrawingArea, DropDown, EventControllerMotion, Label, LevelBar,
-    Orientation, Overlay, ScrolledWindow, StringList,
+    Align, Box as GtkBox, Button, DrawingArea, EventControllerMotion, Image, Label, LevelBar,
+    MenuButton, Orientation, Overlay, Popover, ScrolledWindow, Separator,
 };
 use libadwaita as adw;
 use solakey_core::domain::{AppConfig, AudioLevel, EngineCommand, EngineSnapshot, RemoteButton};
@@ -50,7 +50,6 @@ struct CalloutCard {
 }
 
 struct DetailState {
-    updating_ui: bool,
     mic_active: bool,
 }
 
@@ -63,7 +62,9 @@ pub struct DetailPage {
     left_col: GtkBox,
     right_col: GtkBox,
     window_title: adw::WindowTitle,
-    profile_dropdown: DropDown,
+    profile_menu_btn: MenuButton,
+    profile_popover: Popover,
+    profile_popover_box: GtkBox,
     mic_status_label: Label,
     mic_level_bar: LevelBar,
     mic_test_btn: Button,
@@ -85,29 +86,23 @@ impl DetailPage {
         let window_title = adw::WindowTitle::new("Chromecast Remote", "等待连接…");
         header.set_title_widget(Some(&window_title));
 
-        // Header right: Profile dropdown + Manage profiles button
+        // Header right: Unified Profile switcher & manager MenuButton
         let cfg = engine.config();
-        let profile_names: Vec<&str> = cfg.profiles.iter().map(|p| p.name.as_str()).collect();
-        let profile_dropdown = DropDown::new(
-            Some(StringList::new(&profile_names)),
-            Option::<gtk4::Expression>::None,
-        );
-        if let Some(pos) = cfg
-            .profiles
-            .iter()
-            .position(|p| p.name == cfg.active_profile)
-        {
-            profile_dropdown.set_selected(pos as u32);
-        }
-        profile_dropdown.set_tooltip_text(Some("切换当前按键映射方案"));
+        let profile_popover_box = GtkBox::new(Orientation::Vertical, 2);
+        profile_popover_box.set_margin_top(6);
+        profile_popover_box.set_margin_bottom(6);
+        profile_popover_box.set_margin_start(6);
+        profile_popover_box.set_margin_end(6);
+        profile_popover_box.set_width_request(210);
 
-        let manage_profiles_btn = Button::from_icon_name("document-edit-symbolic");
-        manage_profiles_btn.set_tooltip_text(Some("管理方案（新建 / 复制 / 删除）"));
+        let profile_popover = Popover::new();
+        profile_popover.set_child(Some(&profile_popover_box));
 
-        let header_end = GtkBox::new(Orientation::Horizontal, 6);
-        header_end.append(&profile_dropdown);
-        header_end.append(&manage_profiles_btn);
-        header.pack_end(&header_end);
+        let profile_menu_btn = MenuButton::new();
+        profile_menu_btn.set_label(&cfg.active_profile);
+        profile_menu_btn.set_popover(Some(&profile_popover));
+        profile_menu_btn.set_tooltip_text(Some("切换或管理按键映射方案"));
+        header.pack_end(&profile_menu_btn);
 
         // Scrollable centered canvas stage
         let scroll = ScrolledWindow::new();
@@ -258,14 +253,15 @@ impl DetailPage {
             left_col,
             right_col,
             window_title,
-            profile_dropdown,
+            profile_menu_btn,
+            profile_popover,
+            profile_popover_box,
             mic_status_label,
             mic_level_bar,
             mic_test_btn,
             toast_overlay,
             cards: cards_rc,
             state: Rc::new(RefCell::new(DetailState {
-                updating_ui: false,
                 mic_active: false,
             })),
             engine,
@@ -273,7 +269,7 @@ impl DetailPage {
             rt_handle,
         };
 
-        page.wire_signals(manage_profiles_btn);
+        page.wire_signals();
         page.refresh_overview();
         page
     }
@@ -296,7 +292,7 @@ impl DetailPage {
         self.lines_overlay.queue_draw();
     }
 
-    fn wire_signals(&self, manage_profiles_btn: Button) {
+    fn wire_signals(&self) {
         // 1. Clicking any button on the vector remote opens the modal editor dialog
         {
             let this = self.clone();
@@ -353,38 +349,7 @@ impl DetailPage {
             }
         }
 
-        // 3. Profile dropdown change
-        {
-            let this = self.clone();
-            self.profile_dropdown.connect_selected_notify(move |dd| {
-                if this.state.borrow().updating_ui {
-                    return;
-                }
-                let idx = dd.selected() as usize;
-                let mut cfg = this.engine.config();
-                if let Some(prof) = cfg.profiles.get(idx) {
-                    let name = prof.name.clone();
-                    if cfg.active_profile != name {
-                        cfg.active_profile = name.clone();
-                        this.save_config(cfg, &format!("已切换到方案「{name}」"));
-                    }
-                }
-            });
-        }
-
-        // 4. Manage custom profiles dialog
-        {
-            let this = self.clone();
-            manage_profiles_btn.connect_clicked(move |btn_w| {
-                let cfg = this.engine.config();
-                let this_cb = this.clone();
-                open_profile_manager(btn_w, cfg, move |new_cfg, msg| {
-                    this_cb.save_config(new_cfg, &msg);
-                });
-            });
-        }
-
-        // 5. Test Mic button
+        // 3. Test Mic button
         {
             let this = self.clone();
             self.mic_test_btn.connect_clicked(move |_| {
@@ -444,18 +409,77 @@ impl DetailPage {
             }
         }
 
-        self.state.borrow_mut().updating_ui = true;
-        let names: Vec<&str> = cfg.profiles.iter().map(|p| p.name.as_str()).collect();
-        self.profile_dropdown
-            .set_model(Some(&StringList::new(&names)));
-        if let Some(pos) = cfg
-            .profiles
-            .iter()
-            .position(|p| p.name == cfg.active_profile)
-        {
-            self.profile_dropdown.set_selected(pos as u32);
+        self.profile_menu_btn.set_label(&cfg.active_profile);
+        self.rebuild_profile_popover(&cfg);
+    }
+
+    fn rebuild_profile_popover(&self, cfg: &AppConfig) {
+        while let Some(child) = self.profile_popover_box.first_child() {
+            self.profile_popover_box.remove(&child);
         }
-        self.state.borrow_mut().updating_ui = false;
+
+        for prof in &cfg.profiles {
+            let is_active = prof.name == cfg.active_profile;
+            let row_btn = Button::new();
+            row_btn.add_css_class("flat");
+
+            let row_box = GtkBox::new(Orientation::Horizontal, 8);
+            let lbl = Label::new(Some(&prof.name));
+            lbl.set_halign(Align::Start);
+            lbl.set_hexpand(true);
+            if is_active {
+                lbl.add_css_class("heading");
+            }
+            row_box.append(&lbl);
+
+            let check = Image::from_icon_name("object-select-symbolic");
+            check.set_opacity(if is_active { 1.0 } else { 0.0 });
+            row_box.append(&check);
+
+            row_btn.set_child(Some(&row_box));
+
+            let this = self.clone();
+            let target_name = prof.name.clone();
+            row_btn.connect_clicked(move |_| {
+                this.profile_popover.popdown();
+                let mut cur = this.engine.config();
+                if cur.active_profile != target_name {
+                    cur.active_profile = target_name.clone();
+                    this.save_config(cur, &format!("已切换到方案「{target_name}」"));
+                }
+            });
+
+            self.profile_popover_box.append(&row_btn);
+        }
+
+        let sep = Separator::new(Orientation::Horizontal);
+        sep.set_margin_top(4);
+        sep.set_margin_bottom(4);
+        self.profile_popover_box.append(&sep);
+
+        let manage_btn = Button::new();
+        manage_btn.add_css_class("flat");
+        let manage_box = GtkBox::new(Orientation::Horizontal, 8);
+        let manage_icon = Image::from_icon_name("document-edit-symbolic");
+        let manage_lbl = Label::new(Some("管理方案…"));
+        manage_lbl.set_halign(Align::Start);
+        manage_lbl.set_hexpand(true);
+        manage_box.append(&manage_icon);
+        manage_box.append(&manage_lbl);
+        manage_btn.set_child(Some(&manage_box));
+
+        {
+            let this = self.clone();
+            manage_btn.connect_clicked(move |_| {
+                this.profile_popover.popdown();
+                let cur = this.engine.config();
+                let this_cb = this.clone();
+                open_profile_manager(&this.toast_overlay, cur, move |new_cfg, msg| {
+                    this_cb.save_config(new_cfg, &msg);
+                });
+            });
+        }
+        self.profile_popover_box.append(&manage_btn);
     }
 
     pub fn update_from_snapshot(&self, snap: &EngineSnapshot) {

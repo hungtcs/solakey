@@ -26,7 +26,10 @@ jobs:
             libpipewire-0.3-dev \
             libdbus-1-dev \
             libclang-dev \
-            clang
+            clang \
+            g++ \
+            ca-certificates \
+            curl
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
