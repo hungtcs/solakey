@@ -114,8 +114,13 @@ pub fn build_mic_open(caps: Option<&AtvvCaps>) -> Vec<u8> {
     }
 }
 
-pub fn build_mic_close(_is_v1: bool, _stream_id: u8) -> Vec<u8> {
-    vec![CMD_MIC_CLOSE]
+pub fn build_mic_close(is_v1: bool, _stream_id: u8) -> Vec<u8> {
+    if is_v1 {
+        // Chromecast Remote (ATVV v1.0) stops immediately on `[0x0D, 0x00]`.
+        vec![CMD_MIC_CLOSE, 0x00]
+    } else {
+        vec![CMD_MIC_CLOSE]
+    }
 }
 
 pub fn parse_control_msg(data: &[u8]) -> AtvvControlMsg {

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/solakey-core",
     "crates/solakey-probe",
+    "crates/solakey-gtk",
 ]
 
 [workspace.package]
@@ -18,7 +19,9 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 evdev = { version = "0.13", features = ["tokio"] }
 futures = "0.3"
+gtk4 = { version = "0.9", features = ["v4_14"] }
 hound = "3.5"
+libadwaita = { version = "0.7", features = ["v1_5"] }
 pipewire = "0.9"
 ringbuf = "0.4"
 serde = { version = "1", features = ["derive"] }

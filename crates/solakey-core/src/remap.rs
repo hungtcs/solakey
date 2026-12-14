@@ -15,6 +15,7 @@ pub enum RemapEffect {
     CloseMic,
     ToggleMic,
     SwitchProfile,
+    LaunchApp { app_id: String, display_name: String },
     RunCommand { program: String, args: Vec<String> },
 }
 
@@ -198,6 +199,13 @@ impl ButtonRemapper {
             Action::VoiceHold { .. } => effects.push(RemapEffect::ToggleMic),
             Action::VoiceToggle => effects.push(RemapEffect::ToggleMic),
             Action::SwitchProfile => effects.push(RemapEffect::SwitchProfile),
+            Action::LaunchApp {
+                app_id,
+                display_name,
+            } => effects.push(RemapEffect::LaunchApp {
+                app_id: app_id.clone(),
+                display_name: display_name.clone(),
+            }),
             Action::RunCommand { program, args } => effects.push(RemapEffect::RunCommand {
                 program: program.clone(),
                 args: args.clone(),

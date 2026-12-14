@@ -73,6 +73,10 @@ pub struct BluezAtvvClient {
 }
 
 impl BluezAtvvClient {
+    pub async fn write_raw_tx(&self, data: &[u8]) -> Result<()> {
+        self.tx_char.write(data).await.context("raw TX write failed")
+    }
+
     pub async fn is_connected(&self) -> bool {
         self.device.is_connected().await.unwrap_or(false)
     }
@@ -183,6 +187,8 @@ impl BluezAtvvClient {
             let mut is_v1 = true;
             let mut frame_size: usize = 134;
             let mut stream_id: u8 = 0;
+            let mut active_stream_id: Option<u8> = None;
+            let mut last_rx_chunk: Vec<u8> = Vec::new();
             let mut v1_chunk_seq: u16 = 0;
             let mut rx_buf: Vec<u8> = Vec::with_capacity(256);
             let mut decoder = ImaAdpcmDecoder::new();
@@ -213,6 +219,13 @@ impl BluezAtvvClient {
                                 }
                             }
                             AtvvControlMsg::AudioStart { reason, codec, stream_id: sid } => {
+                                // Deduplicate repeated BlueZ PropertiesChanged notifications for the same stream
+                                if sid.is_some() && active_stream_id == sid {
+                                    debug!("Ignoring duplicate AUDIO_START for stream_id={:?}", sid);
+                                    continue;
+                                }
+                                active_stream_id = sid;
+                                last_rx_chunk.clear();
                                 rx_buf.clear();
                                 decoder.reset(0, 0);
                                 v1_chunk_seq = 0;
@@ -236,6 +249,8 @@ impl BluezAtvvClient {
                                 }).await;
                             }
                             AtvvControlMsg::AudioStop { reason } => {
+                                active_stream_id = None;
+                                last_rx_chunk.clear();
                                 rx_buf.clear();
                                 info!("ATVV AUDIO_STOP: reason={:?}", reason);
                                 let _ = event_tx.send(AtvvEvent::AudioStop { reason }).await;
@@ -255,6 +270,13 @@ impl BluezAtvvClient {
                         }
                     }
                     Some(rx_chunk) = rx_notify.next() => {
+                        // Deduplicate identical consecutive BLE notifications (can happen if BlueZ fans out PropertiesChanged)
+                        if !rx_chunk.is_empty() && rx_chunk == last_rx_chunk {
+                            continue;
+                        }
+                        last_rx_chunk.clear();
+                        last_rx_chunk.extend_from_slice(&rx_chunk);
+
                         if is_v1 {
                             let samples = decoder.decode_raw_stream(&rx_chunk);
                             let seq_num = v1_chunk_seq;
@@ -279,6 +301,8 @@ impl BluezAtvvClient {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
                             ControlCmd::OpenMic => {
+                                active_stream_id = None;
+                                last_rx_chunk.clear();
                                 rx_buf.clear();
                                 let open = build_mic_open(caps.as_ref());
                                 debug!("Sending MIC_OPEN: {:02x?}", open);
@@ -287,11 +311,17 @@ impl BluezAtvvClient {
                                 }
                             }
                             ControlCmd::CloseMic => {
+                                active_stream_id = None;
+                                last_rx_chunk.clear();
                                 let close = build_mic_close(is_v1, stream_id);
                                 debug!("Sending MIC_CLOSE: {:02x?}", close);
                                 if let Err(e) = tx_char.write(&close).await {
                                     warn!("Failed to send MIC_CLOSE: {e}");
                                 }
+                            }
+                            ControlCmd::ExtendMic => {
+                                debug!("Sending MIC_EXTEND: [0e]");
+                                let _ = tx_char.write(&[0x0E]).await;
                             }
                         }
                     }
@@ -310,6 +340,7 @@ impl BluezAtvvClient {
 enum ControlCmd {
     OpenMic,
     CloseMic,
+    ExtendMic,
 }
 
 #[derive(Clone)]
@@ -328,6 +359,13 @@ impl AtvvController {
     pub async fn close_mic(&self) -> Result<()> {
         self.cmd_tx
             .send(ControlCmd::CloseMic)
+            .await
+            .map_err(|_| anyhow!("ATVV loop closed"))
+    }
+
+    pub async fn extend_mic(&self) -> Result<()> {
+        self.cmd_tx
+            .send(ControlCmd::ExtendMic)
             .await
             .map_err(|_| anyhow!("ATVV loop closed"))
     }

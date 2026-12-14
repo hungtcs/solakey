@@ -57,6 +57,8 @@ enum Commands {
         #[arg(long)]
         no_grab: bool,
     },
+    /// Probe ATVV MIC_OPEN mode bytes (0x00..0x03) and MIC_CLOSE behavior on real hardware
+    ProbeModes,
 }
 
 #[tokio::main]
@@ -82,7 +84,66 @@ async fn main() -> Result<()> {
             no_mic,
             no_grab,
         } => cmd_run(config, no_mic, no_grab).await,
+        Commands::ProbeModes => cmd_probe_modes().await,
     }
+}
+
+async fn cmd_probe_modes() -> Result<()> {
+    let client = BluezAtvvClient::connect(None).await?;
+    println!("Connected to {} ({})", client.info.name, client.info.id);
+    let (mut events, ctrl) = client.start_listening(false).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    for round in 1..=2 {
+        println!("\n=== Toggle-Mic Verification Round {round} ===");
+        ctrl.open_mic().await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut frames = 0usize;
+        let mut peak_max = 0u16;
+        let mut stopped_early = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+                Ok(Some(AtvvEvent::AudioStart { stream_id, sample_rate, .. })) => {
+                    println!("  [OK] AUDIO_START (sid={stream_id}, {sample_rate}Hz)");
+                }
+                Ok(Some(AtvvEvent::AudioFrame { samples, .. })) => {
+                    frames += 1;
+                    if let Some(p) = samples.iter().map(|s| s.unsigned_abs()).max() {
+                        peak_max = peak_max.max(p);
+                    }
+                }
+                Ok(Some(AtvvEvent::AudioStop { reason })) => {
+                    println!("  [WARN] early AUDIO_STOP: reason={reason:?} after {frames} frames");
+                    stopped_early = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        println!("  After 2s: frames={frames}, peak={peak_max}/32768, stopped_early={stopped_early}");
+
+        let t_close = std::time::Instant::now();
+        ctrl.close_mic().await?;
+        let close_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut closed_ok = false;
+        while tokio::time::Instant::now() < close_deadline {
+            if let Ok(Some(AtvvEvent::AudioStop { reason })) =
+                tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+            {
+                println!(
+                    "  [OK] AUDIO_STOP received in {}ms (reason={reason:?})",
+                    t_close.elapsed().as_millis()
+                );
+                closed_ok = true;
+                break;
+            }
+        }
+        if !closed_ok {
+            println!("  [FAIL] Did not receive AUDIO_STOP within 1s after MIC_CLOSE");
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    Ok(())
 }
 
 async fn cmd_devices() -> Result<()> {

@@ -58,6 +58,16 @@ impl MicTransportControl for SharedMicControl {
             }
         })
     }
+
+    fn extend_mic(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        let ctrl = self.inner.read().unwrap().clone();
+        Box::pin(async move {
+            match ctrl {
+                Some(c) => c.extend_mic().await,
+                None => Ok(()),
+            }
+        })
+    }
 }
 
 /// Keeps Linux platform supervisors alive while the engine runs.
@@ -177,7 +187,7 @@ fn spawn_atvv_supervisor(
                     logged_waiting = false;
                     let info = client.info.clone();
                     let mut last_battery = info.battery;
-                    match client.start_listening(true).await {
+                    match client.start_listening(false).await {
                         Ok((mut atvv_rx, ctrl)) => {
                             shared_mic.set(Some(ctrl));
                             info!(

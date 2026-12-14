@@ -16,16 +16,19 @@ use tracing::{debug, info, warn};
 
 use crate::audio::{AudioPipeline, AtvvEvent};
 use crate::domain::{
-    AppConfig, AudioLevel, ButtonInputEvent, EngineCommand, EngineEvent, EngineSnapshot,
-    RemoteButton, RemoteDeviceInfo,
+    Action, AppConfig, AudioLevel, ButtonInputEvent, EngineCommand, EngineEvent, EngineSnapshot,
+    KeyCombo, RemoteButton, RemoteDeviceInfo,
 };
 use crate::remap::{ButtonRemapper, RemapEffect};
 use crate::traits::KeyEmitter;
 
-/// Trait abstracting host-side microphone open/close commands (e.g. BLE ATVV TX).
+/// Trait abstracting host-side microphone open/close/extend commands (e.g. BLE ATVV TX).
 pub trait MicTransportControl: Send + Sync {
     fn open_mic(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
     fn close_mic(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+    fn extend_mic(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Messages fed from the platform voice supervisor into the core engine.
@@ -130,7 +133,12 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
         let initial_lp = config.read().unwrap().device.long_press_ms;
         let mut remapper = ButtonRemapper::new(Duration::from_millis(initial_lp));
         let mut mic_active = false;
+        let mut mic_toggled_on = false;
+        let mut toggle_reopen_budget: u8 = 0;
+        let mut expecting_host_audio_start: Option<Instant> = None;
+        let mut voice_companion_hold: Option<KeyCombo> = None;
         let mut tick_interval = tokio::time::interval(Duration::from_millis(30));
+        let mut keepalive_interval = tokio::time::interval(Duration::from_secs(12));
 
         loop {
             tokio::select! {
@@ -179,7 +187,10 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                         eff,
                                         &key_emitter,
                                         &mic_control,
+                                        &audio_pipeline,
                                         &mut mic_active,
+                                        &mut mic_toggled_on,
+                                        &mut expecting_host_audio_start,
                                         &mut remapper,
                                         &config,
                                         &snapshot,
@@ -200,12 +211,22 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                 eff,
                                 &key_emitter,
                                 &mic_control,
+                                &audio_pipeline,
                                 &mut mic_active,
+                                &mut mic_toggled_on,
+                                &mut expecting_host_audio_start,
                                 &mut remapper,
                                 &config,
                                 &snapshot,
                                 &event_tx,
                             ).await;
+                        }
+                    }
+                }
+                _ = keepalive_interval.tick() => {
+                    if mic_toggled_on && mic_active {
+                        if let Some(ctrl) = &mic_control {
+                            let _ = ctrl.extend_mic().await;
                         }
                     }
                 }
@@ -216,6 +237,7 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                             let _ = event_tx.send(EngineEvent::RemoteConnected(info));
                         }
                         VoiceTransportMessage::Disconnected => {
+                            mic_toggled_on = false;
                             if mic_active {
                                 mic_active = false;
                                 audio_pipeline.on_stream_stop();
@@ -242,33 +264,225 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                         button: RemoteButton::Voice,
                                         pressed: true,
                                     });
+                                    let voice_action = config
+                                        .read()
+                                        .unwrap()
+                                        .current_profile()
+                                        .and_then(|p| p.get_binding(RemoteButton::Voice))
+                                        .map(|b| b.click.clone())
+                                        .unwrap_or(Action::VoiceHold { also_hold: None });
+
+                                    match voice_action {
+                                        Action::VoiceHold { also_hold } => {
+                                            if let Some(ctrl) = &mic_control {
+                                                if let Err(e) = ctrl.open_mic().await {
+                                                    warn!("open_mic on START_SEARCH failed: {e}");
+                                                }
+                                            }
+                                            if let Some(combo) = also_hold {
+                                                if let Err(e) = key_emitter.press_combo(&combo) {
+                                                    warn!("voice companion press_combo failed: {e}");
+                                                }
+                                                voice_companion_hold = Some(combo);
+                                            }
+                                        }
+                                        other => {
+                                            // Non-VoiceHold binding on the ATVV voice button:
+                                            // execute as a single tap and immediately clear visual press.
+                                            let eff = match other {
+                                                Action::None => None,
+                                                Action::TapKey { combo } | Action::HoldKey { combo } => {
+                                                    Some(RemapEffect::TapKey(combo))
+                                                }
+                                                Action::VoiceToggle => Some(RemapEffect::ToggleMic),
+                                                Action::SwitchProfile => Some(RemapEffect::SwitchProfile),
+                                                Action::LaunchApp { app_id, display_name } => {
+                                                    Some(RemapEffect::LaunchApp { app_id, display_name })
+                                                }
+                                                Action::RunCommand { program, args } => {
+                                                    Some(RemapEffect::RunCommand { program, args })
+                                                }
+                                                Action::VoiceHold { .. } => unreachable!(),
+                                            };
+                                            if let Some(eff) = eff {
+                                                if matches!(eff, RemapEffect::ToggleMic) && !mic_toggled_on {
+                                                    toggle_reopen_budget = 1;
+                                                }
+                                                execute_effect(
+                                                    RemoteButton::Voice,
+                                                    eff,
+                                                    &key_emitter,
+                                                    &mic_control,
+                                                    &audio_pipeline,
+                                                    &mut mic_active,
+                                                    &mut mic_toggled_on,
+                                                    &mut expecting_host_audio_start,
+                                                    &mut remapper,
+                                                    &config,
+                                                    &snapshot,
+                                                    &event_tx,
+                                                ).await;
+                                            }
+                                            let _ = event_tx.send(EngineEvent::ButtonActivity {
+                                                button: RemoteButton::Voice,
+                                                pressed: false,
+                                            });
+                                        }
+                                    }
                                 }
                                 AtvvEvent::AudioStart { sample_rate, .. } => {
-                                    mic_active = true;
-                                    snapshot.write().unwrap().mic_active = true;
-                                    audio_pipeline.on_stream_start(sample_rate);
-                                    let _ = event_tx.send(EngineEvent::MicStateChanged { active: true });
+                                    // G9N9N returns reason=3 for BOTH physical Voice button HTT and host MIC_OPEN.
+                                    // Distinguish them reliably by whether we just sent a host `MIC_OPEN` within 1.5s.
+                                    let is_host_initiated = expecting_host_audio_start
+                                        .take()
+                                        .map(|t| t.elapsed() < Duration::from_millis(1500))
+                                        .unwrap_or(false);
+
+                                    if !is_host_initiated {
+                                        let _ = event_tx.send(EngineEvent::ButtonActivity {
+                                            button: RemoteButton::Voice,
+                                            pressed: true,
+                                        });
+                                        let voice_action = config
+                                            .read()
+                                            .unwrap()
+                                            .current_profile()
+                                            .and_then(|p| p.get_binding(RemoteButton::Voice))
+                                            .map(|b| b.click.clone())
+                                            .unwrap_or(Action::VoiceHold { also_hold: None });
+
+                                        match voice_action {
+                                            Action::VoiceHold { also_hold } => {
+                                                mic_toggled_on = false;
+                                                toggle_reopen_budget = 0;
+                                                mic_active = true;
+                                                snapshot.write().unwrap().mic_active = true;
+                                                audio_pipeline.on_stream_start(sample_rate);
+                                                let _ = event_tx.send(EngineEvent::MicStateChanged { active: true });
+                                                if let Some(combo) = also_hold {
+                                                    if let Err(e) = key_emitter.press_combo(&combo) {
+                                                        warn!("voice companion press_combo failed: {e}");
+                                                    }
+                                                    voice_companion_hold = Some(combo);
+                                                }
+                                            }
+                                            Action::VoiceToggle => {
+                                                if mic_toggled_on {
+                                                    // Second press -> turn toggle-mic OFF immediately
+                                                    mic_toggled_on = false;
+                                                    toggle_reopen_budget = 0;
+                                                    set_mic_state(
+                                                        false,
+                                                        &mic_control,
+                                                        &audio_pipeline,
+                                                        &mut mic_active,
+                                                        &mut expecting_host_audio_start,
+                                                        &snapshot,
+                                                        &event_tx,
+                                                    ).await;
+                                                } else {
+                                                    // First press -> turn toggle-mic ON and arm 1 reopen for key-release stop
+                                                    mic_toggled_on = true;
+                                                    toggle_reopen_budget = 1;
+                                                    mic_active = true;
+                                                    snapshot.write().unwrap().mic_active = true;
+                                                    audio_pipeline.on_stream_start(sample_rate);
+                                                    let _ = event_tx.send(EngineEvent::MicStateChanged { active: true });
+                                                }
+                                            }
+                                            other => {
+                                                // Voice button remapped to a non-mic action:
+                                                // immediately close the hardware mic and execute the remapped action!
+                                                if let Some(ctrl) = &mic_control {
+                                                    let _ = ctrl.close_mic().await;
+                                                }
+                                                let eff = match other {
+                                                    Action::None => None,
+                                                    Action::TapKey { combo } | Action::HoldKey { combo } => {
+                                                        Some(RemapEffect::TapKey(combo))
+                                                    }
+                                                    Action::SwitchProfile => Some(RemapEffect::SwitchProfile),
+                                                    Action::LaunchApp { app_id, display_name } => {
+                                                        Some(RemapEffect::LaunchApp { app_id, display_name })
+                                                    }
+                                                    Action::RunCommand { program, args } => {
+                                                        Some(RemapEffect::RunCommand { program, args })
+                                                    }
+                                                    Action::VoiceHold { .. } | Action::VoiceToggle => unreachable!(),
+                                                };
+                                                if let Some(eff) = eff {
+                                                    execute_effect(
+                                                        RemoteButton::Voice,
+                                                        eff,
+                                                        &key_emitter,
+                                                        &mic_control,
+                                                        &audio_pipeline,
+                                                        &mut mic_active,
+                                                        &mut mic_toggled_on,
+                                                        &mut expecting_host_audio_start,
+                                                        &mut remapper,
+                                                        &config,
+                                                        &snapshot,
+                                                        &event_tx,
+                                                    ).await;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        // Host-initiated MIC_OPEN (from ToggleMic reopen, Mute button, or UI Test Mic)
+                                        mic_active = true;
+                                        snapshot.write().unwrap().mic_active = true;
+                                        audio_pipeline.on_stream_start(sample_rate);
+                                        let _ = event_tx.send(EngineEvent::MicStateChanged { active: true });
+                                    }
                                 }
                                 AtvvEvent::AudioFrame { samples, .. } => {
-                                    let level = audio_pipeline.on_audio_frame(&samples);
-                                    snapshot.write().unwrap().last_audio_level = level;
-                                    let _ = event_tx.send(EngineEvent::AudioLevelUpdated(level));
+                                    if mic_active {
+                                        let level = audio_pipeline.on_audio_frame(&samples);
+                                        snapshot.write().unwrap().last_audio_level = level;
+                                        let _ = event_tx.send(EngineEvent::AudioLevelUpdated(level));
+                                    }
                                 }
                                 AtvvEvent::AudioStop { .. } => {
-                                    mic_active = false;
-                                    {
-                                        let mut s = snapshot.write().unwrap();
-                                        s.mic_active = false;
-                                        s.last_audio_level = AudioLevel::default();
+                                    if let Some(combo) = voice_companion_hold.take() {
+                                        let _ = key_emitter.release_combo(&combo);
                                     }
-                                    audio_pipeline.on_stream_stop();
-                                    let _ = event_tx.send(EngineEvent::MicStateChanged { active: false });
                                     let _ = event_tx.send(EngineEvent::ButtonActivity {
                                         button: RemoteButton::Voice,
                                         pressed: false,
                                     });
+                                    // At most 1 automatic reopen when Voice button release cuts off a newly toggled-on stream.
+                                    if mic_toggled_on && toggle_reopen_budget > 0 {
+                                        toggle_reopen_budget -= 1;
+                                        expecting_host_audio_start = Some(Instant::now());
+                                        info!("Toggle-mic active: reopening remote mic via host MIC_OPEN");
+                                        if let Some(ctrl) = &mic_control {
+                                            let ctrl_clone = ctrl.clone();
+                                            tokio::spawn(async move {
+                                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                                let _ = ctrl_clone.open_mic().await;
+                                            });
+                                        }
+                                    } else {
+                                        mic_toggled_on = false;
+                                        toggle_reopen_budget = 0;
+                                        if mic_active {
+                                            mic_active = false;
+                                            {
+                                                let mut s = snapshot.write().unwrap();
+                                                s.mic_active = false;
+                                                s.last_audio_level = AudioLevel::default();
+                                            }
+                                            audio_pipeline.on_stream_stop();
+                                            let _ = event_tx.send(EngineEvent::MicStateChanged { active: false });
+                                        }
+                                    }
                                 }
                                 AtvvEvent::MicOpenError { error_code } => {
+                                    warn!("ATVV mic open error ({error_code:?}); attempting reset close_mic");
+                                    if let Some(ctrl) = &mic_control {
+                                        let _ = ctrl.close_mic().await;
+                                    }
                                     let _ = event_tx.send(EngineEvent::Error(
                                         format!("ATVV mic open error: {error_code:?}")
                                     ));
@@ -306,16 +520,17 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                             let _ = event_tx.send(EngineEvent::ProfileChanged(name));
                         }
                         EngineCommand::SetMicActive(want) => {
-                            if let Some(ctrl) = &mic_control {
-                                let res = if want {
-                                    ctrl.open_mic().await
-                                } else {
-                                    ctrl.close_mic().await
-                                };
-                                if let Err(e) = res {
-                                    warn!("SetMicActive({want}) failed: {e}");
-                                }
-                            }
+                            mic_toggled_on = want;
+                            toggle_reopen_budget = 0;
+                            set_mic_state(
+                                want,
+                                &mic_control,
+                                &audio_pipeline,
+                                &mut mic_active,
+                                &mut expecting_host_audio_start,
+                                &snapshot,
+                                &event_tx,
+                            ).await;
                         }
                         EngineCommand::Shutdown => {
                             info!("SolaKey engine shutting down");
@@ -360,13 +575,54 @@ async fn release_held_effects(
     }
 }
 
+async fn set_mic_state(
+    want: bool,
+    mic_control: &Option<Arc<dyn MicTransportControl>>,
+    audio_pipeline: &AudioPipeline,
+    mic_active: &mut bool,
+    expecting_host_audio_start: &mut Option<Instant>,
+    snapshot: &Arc<RwLock<EngineSnapshot>>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+) {
+    if want {
+        *expecting_host_audio_start = Some(Instant::now());
+        if let Some(ctrl) = mic_control {
+            if let Err(e) = ctrl.open_mic().await {
+                *expecting_host_audio_start = None;
+                warn!("open_mic failed: {e}");
+            }
+        }
+    } else {
+        *expecting_host_audio_start = None;
+        // Immediately stop local audio pipeline & update UI even if remote delays AUDIO_STOP.
+        if *mic_active {
+            *mic_active = false;
+            {
+                let mut s = snapshot.write().unwrap();
+                s.mic_active = false;
+                s.last_audio_level = AudioLevel::default();
+            }
+            audio_pipeline.on_stream_stop();
+            let _ = event_tx.send(EngineEvent::MicStateChanged { active: false });
+        }
+        if let Some(ctrl) = mic_control {
+            if let Err(e) = ctrl.close_mic().await {
+                warn!("close_mic failed: {e}");
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_effect(
     button: RemoteButton,
     effect: RemapEffect,
     key_emitter: &Arc<dyn KeyEmitter>,
     mic_control: &Option<Arc<dyn MicTransportControl>>,
+    audio_pipeline: &AudioPipeline,
     mic_active: &mut bool,
+    mic_toggled_on: &mut bool,
+    expecting_host_audio_start: &mut Option<Instant>,
     remapper: &mut ButtonRemapper,
     config: &Arc<RwLock<AppConfig>>,
     snapshot: &Arc<RwLock<EngineSnapshot>>,
@@ -380,6 +636,16 @@ async fn execute_effect(
         RemapEffect::CloseMic => "Close Mic".into(),
         RemapEffect::ToggleMic => "Toggle Mic".into(),
         RemapEffect::SwitchProfile => "Switch Profile".into(),
+        RemapEffect::LaunchApp {
+            app_id,
+            display_name,
+        } => {
+            if display_name.is_empty() {
+                format!("Launch {app_id}")
+            } else {
+                format!("Launch {display_name}")
+            }
+        }
         RemapEffect::RunCommand { program, .. } => format!("Run {program}"),
     };
     debug!("Button {button} -> {desc}");
@@ -405,30 +671,40 @@ async fn execute_effect(
             }
         }
         RemapEffect::OpenMic => {
-            if let Some(ctrl) = mic_control {
-                if let Err(e) = ctrl.open_mic().await {
-                    warn!("open_mic failed: {e}");
-                }
-            }
+            set_mic_state(
+                true,
+                mic_control,
+                audio_pipeline,
+                mic_active,
+                expecting_host_audio_start,
+                snapshot,
+                event_tx,
+            ).await;
         }
         RemapEffect::CloseMic => {
-            if let Some(ctrl) = mic_control {
-                if let Err(e) = ctrl.close_mic().await {
-                    warn!("close_mic failed: {e}");
-                }
-            }
+            *mic_toggled_on = false;
+            set_mic_state(
+                false,
+                mic_control,
+                audio_pipeline,
+                mic_active,
+                expecting_host_audio_start,
+                snapshot,
+                event_tx,
+            ).await;
         }
         RemapEffect::ToggleMic => {
-            if let Some(ctrl) = mic_control {
-                let res = if *mic_active {
-                    ctrl.close_mic().await
-                } else {
-                    ctrl.open_mic().await
-                };
-                if let Err(e) = res {
-                    warn!("toggle_mic failed: {e}");
-                }
-            }
+            let next = !(*mic_active || *mic_toggled_on);
+            *mic_toggled_on = next;
+            set_mic_state(
+                next,
+                mic_control,
+                audio_pipeline,
+                mic_active,
+                expecting_host_audio_start,
+                snapshot,
+                event_tx,
+            ).await;
         }
         RemapEffect::SwitchProfile => {
             release_held_effects(remapper, key_emitter, mic_control, mic_active).await;
@@ -438,6 +714,20 @@ async fn execute_effect(
                 info!("Switched profile -> {name}");
                 let _ = event_tx.send(EngineEvent::ProfileChanged(name));
             }
+        }
+        RemapEffect::LaunchApp { app_id, .. } => {
+            tokio::spawn(async move {
+                info!("Launching desktop app: {app_id}");
+                match tokio::process::Command::new("gtk-launch")
+                    .arg(&app_id)
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        let _ = child.wait().await;
+                    }
+                    Err(e) => warn!("failed to launch app '{app_id}' via gtk-launch: {e}"),
+                }
+            });
         }
         RemapEffect::RunCommand { program, args } => {
             tokio::spawn(async move {
@@ -449,5 +739,185 @@ async fn execute_effect(
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{ButtonBinding, LogicalKey, Profile};
+    use crate::traits::NullVirtualMicSink;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockMicControl {
+        opens: Mutex<usize>,
+        closes: Mutex<usize>,
+    }
+
+    impl MicTransportControl for MockMicControl {
+        fn open_mic(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            *self.opens.lock().unwrap() += 1;
+            Box::pin(async { Ok(()) })
+        }
+        fn close_mic(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            *self.closes.lock().unwrap() += 1;
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockKeyEmitter {
+        tapped: Mutex<Vec<KeyCombo>>,
+    }
+
+    impl KeyEmitter for MockKeyEmitter {
+        fn tap_combo(&self, combo: &KeyCombo) -> Result<()> {
+            self.tapped.lock().unwrap().push(combo.clone());
+            Ok(())
+        }
+        fn press_combo(&self, _combo: &KeyCombo) -> Result<()> {
+            Ok(())
+        }
+        fn release_combo(&self, _combo: &KeyCombo) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_button_toggle_reopens_once_and_stops_on_second_press() {
+        let mut prof = Profile {
+            name: "Test".into(),
+            bindings: Default::default(),
+        };
+        prof.set_binding(
+            RemoteButton::Voice,
+            ButtonBinding::click_only(Action::VoiceToggle),
+        );
+        let cfg = AppConfig {
+            active_profile: "Test".into(),
+            profiles: vec![prof],
+            ..AppConfig::default()
+        };
+
+        let mock_mic = Arc::new(MockMicControl::default());
+        let (_in_tx, in_rx) = mpsc::channel(16);
+        let (voice_tx, voice_rx) = mpsc::channel(16);
+
+        let handle = spawn_engine(EngineRuntimeInputs {
+            config: cfg,
+            virtual_mic_name: Some("Test Mic".into()),
+            key_emitter: Arc::new(MockKeyEmitter::default()),
+            audio_pipeline: AudioPipeline::new(Arc::new(NullVirtualMicSink { sample_rate: 16000 })),
+            mic_control: Some(mock_mic.clone()),
+            input_rx: in_rx,
+            voice_rx,
+        });
+
+        // 1. User presses physical Voice button (G9N9N emits AUDIO_START reason=3!)
+        voice_tx
+            .send(VoiceTransportMessage::Atvv(AtvvEvent::AudioStart {
+                sample_rate: 16000,
+                stream_id: 1,
+                reason: Some(3),
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(handle.snapshot().mic_active);
+
+        // 2. User releases physical Voice button (G9N9N emits AUDIO_STOP reason=2)
+        // Engine should keep mic_active=true and call open_mic() once after 120ms
+        voice_tx
+            .send(VoiceTransportMessage::Atvv(AtvvEvent::AudioStop {
+                reason: Some(2),
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(*mock_mic.opens.lock().unwrap(), 1);
+        assert!(handle.snapshot().mic_active);
+
+        // Host reopen succeeds (AUDIO_START reason=3)
+        voice_tx
+            .send(VoiceTransportMessage::Atvv(AtvvEvent::AudioStart {
+                sample_rate: 16000,
+                stream_id: 2,
+                reason: Some(3),
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(handle.snapshot().mic_active);
+
+        // 3. User presses physical Voice button a second time (also reason=3!) -> immediately turns mic OFF
+        voice_tx
+            .send(VoiceTransportMessage::Atvv(AtvvEvent::AudioStart {
+                sample_rate: 16000,
+                stream_id: 3,
+                reason: Some(3),
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!handle.snapshot().mic_active);
+        assert_eq!(*mock_mic.closes.lock().unwrap(), 1);
+
+        let _ = handle.send_command(EngineCommand::Shutdown).await;
+    }
+
+    #[tokio::test]
+    async fn voice_button_remapped_to_key_closes_mic_and_taps_key() {
+        let mut prof = Profile {
+            name: "Test".into(),
+            bindings: Default::default(),
+        };
+        prof.set_binding(
+            RemoteButton::Voice,
+            ButtonBinding::click_only(Action::TapKey {
+                combo: KeyCombo::single(LogicalKey::Enter),
+            }),
+        );
+        let cfg = AppConfig {
+            active_profile: "Test".into(),
+            profiles: vec![prof],
+            ..AppConfig::default()
+        };
+
+        let mock_mic = Arc::new(MockMicControl::default());
+        let mock_keys = Arc::new(MockKeyEmitter::default());
+        let (_in_tx, in_rx) = mpsc::channel(16);
+        let (voice_tx, voice_rx) = mpsc::channel(16);
+
+        let handle = spawn_engine(EngineRuntimeInputs {
+            config: cfg,
+            virtual_mic_name: Some("Test Mic".into()),
+            key_emitter: mock_keys.clone(),
+            audio_pipeline: AudioPipeline::new(Arc::new(NullVirtualMicSink { sample_rate: 16000 })),
+            mic_control: Some(mock_mic.clone()),
+            input_rx: in_rx,
+            voice_rx,
+        });
+
+        // User presses Voice button -> remote emits AUDIO_START reason=3
+        voice_tx
+            .send(VoiceTransportMessage::Atvv(AtvvEvent::AudioStart {
+                sample_rate: 16000,
+                stream_id: 1,
+                reason: Some(3),
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Mic stays inactive, hardware mic is closed, and Enter key was tapped!
+        assert!(!handle.snapshot().mic_active);
+        assert_eq!(*mock_mic.closes.lock().unwrap(), 1);
+        assert_eq!(
+            *mock_keys.tapped.lock().unwrap(),
+            vec![KeyCombo::single(LogicalKey::Enter)]
+        );
+
+        let _ = handle.send_command(EngineCommand::Shutdown).await;
     }
 }

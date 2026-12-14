@@ -22,6 +22,12 @@ pub enum Action {
     VoiceToggle,
     /// Switch to the next mapping profile.
     SwitchProfile,
+    /// Launch a desktop application (Linux: `.desktop` ID, macOS: bundle ID / app path).
+    LaunchApp {
+        app_id: String,
+        #[serde(default)]
+        display_name: String,
+    },
     /// Execute a shell command asynchronously.
     RunCommand {
         program: String,
