@@ -117,6 +117,7 @@ jobs:
             pipewire-devel \
             dbus-devel \
             curl \
+            git \
             tar
 
       - name: Setup Rust toolchain

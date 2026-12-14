@@ -713,6 +713,7 @@ fn draw_mute_icon(cr: &cairo::Context, cx: f64, cy: f64, st: &CanvasState, pal: 
     cr.stroke().ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_btn_text(
     cr: &cairo::Context,
     cx: f64,

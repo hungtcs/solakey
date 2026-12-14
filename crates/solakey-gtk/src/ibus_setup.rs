@@ -92,11 +92,10 @@ fn append_solakey_source(current: &str) -> Result<String> {
     if trimmed.is_empty() || trimmed == "[]" || trimmed == "@a(ss) []" {
         return Ok("[('ibus', 'solakey')]".to_string());
     }
-    if let Some(prefix) = trimmed.strip_suffix(']') {
-        if prefix.starts_with('[') {
+    if let Some(prefix) = trimmed.strip_suffix(']')
+        && prefix.starts_with('[') {
             return Ok(format!("{prefix}, ('ibus', 'solakey')]"));
         }
-    }
     Err(anyhow!("unexpected gsettings sources format: {trimmed}"))
 }
 

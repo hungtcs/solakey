@@ -51,11 +51,10 @@ async fn read_battery_level(dev: &Device) -> Option<u8> {
     for svc in services {
         if svc.uuid().await.ok() == Some(BATTERY_SERVICE_UUID) {
             for ch in svc.characteristics().await.ok()? {
-                if ch.uuid().await.ok() == Some(BATTERY_LEVEL_UUID) {
-                    if let Ok(val) = ch.read().await {
+                if ch.uuid().await.ok() == Some(BATTERY_LEVEL_UUID)
+                    && let Ok(val) = ch.read().await {
                         return val.first().copied();
                     }
-                }
             }
         }
     }
@@ -94,11 +93,10 @@ impl BluezAtvvClient {
 
         let mut selected: Option<Device> = None;
         for addr in adapter.device_addresses().await? {
-            if let Some(want) = target_mac {
-                if addr != want {
+            if let Some(want) = target_mac
+                && addr != want {
                     continue;
                 }
-            }
             let dev = adapter.device(addr)?;
             let uuids = dev.uuids().await?.unwrap_or_default();
             if !uuids.contains(&ATVV_SERVICE_UUID) {
@@ -338,6 +336,7 @@ impl BluezAtvvClient {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
 enum ControlCmd {
     OpenMic,
     CloseMic,

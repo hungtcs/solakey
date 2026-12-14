@@ -11,6 +11,8 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use solakey_core::domain::{AppConfig, Profile};
 
+type RebuildCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
 /// Open an Adwaita dialog to manage mapping profiles with in-place live updates.
 pub fn open_profile_manager<F: Fn(AppConfig, String) + 'static>(
     parent: &impl IsA<gtk4::Widget>,
@@ -91,7 +93,7 @@ pub fn open_profile_manager<F: Fn(AppConfig, String) + 'static>(
     dialog.set_child(Some(&toolbar));
 
     // In-place rebuild function for the profiles list
-    let rebuild_list: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let rebuild_list: RebuildCallback = Rc::new(RefCell::new(None));
     {
         let cfg_state = cfg_state.clone();
         let on_save = on_save.clone();
@@ -236,11 +238,10 @@ pub fn open_profile_manager<F: Fn(AppConfig, String) + 'static>(
                         let updated = {
                             let mut c = cfg_st.borrow_mut();
                             c.profiles.retain(|p| p.name != target);
-                            if c.active_profile == target {
-                                if let Some(first) = c.profiles.first() {
+                            if c.active_profile == target
+                                && let Some(first) = c.profiles.first() {
                                     c.active_profile = first.name.clone();
                                 }
-                            }
                             c.clone()
                         };
                         save_cb(updated, format!("已删除方案「{target}」"));
@@ -381,7 +382,7 @@ fn open_rename_dialog(
     old_name: &str,
     cfg_state: Rc<RefCell<AppConfig>>,
     on_save: Rc<dyn Fn(AppConfig, String)>,
-    rebuild_list: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    rebuild_list: RebuildCallback,
 ) {
     let dlg = adw::Dialog::builder()
         .title(format!("重命名「{old_name}」"))

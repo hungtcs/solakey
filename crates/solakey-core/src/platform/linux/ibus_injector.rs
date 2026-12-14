@@ -51,11 +51,10 @@ impl IbusTextInjector {
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            if let Some(p) = prev {
-                if !p.is_empty() && p != "solakey" {
+            if let Some(p) = prev
+                && !p.is_empty() && p != "solakey" {
                     let _ = Command::new("ibus").args(["engine", &p]).status();
                 }
-            }
 
             if !ready {
                 let helper = locate_ibus_helper()?;
@@ -145,22 +144,20 @@ impl TextInjector for IbusTextInjector {
 
 impl Drop for IbusTextInjector {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut c) = guard.take() {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut c) = guard.take() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
-        }
     }
 }
 
 fn locate_ibus_helper() -> Result<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             candidates.push(dir.join("ibus-engine-solakey"));
         }
-    }
     candidates.push(PathBuf::from("assets/ibus/ibus-engine-solakey"));
     candidates.push(PathBuf::from("/usr/libexec/ibus-engine-solakey"));
     candidates.push(PathBuf::from("/usr/bin/ibus-engine-solakey"));

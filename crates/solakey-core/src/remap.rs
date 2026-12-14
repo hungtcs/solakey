@@ -189,8 +189,8 @@ impl ButtonRemapper {
             if state.long_press_fired {
                 continue;
             }
-            if now.duration_since(state.pressed_at) >= self.long_press_threshold {
-                if let Some(ButtonBinding {
+            if now.duration_since(state.pressed_at) >= self.long_press_threshold
+                && let Some(ButtonBinding {
                     long_press: Some(lp),
                     ..
                 }) = profile.get_binding(button)
@@ -202,7 +202,6 @@ impl ButtonRemapper {
                         out.push((button, e));
                     }
                 }
-            }
         }
         out
     }

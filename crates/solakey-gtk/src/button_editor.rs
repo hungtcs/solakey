@@ -526,7 +526,7 @@ pub fn open_button_editor<F: Fn(AppConfig, String) + 'static>(
         dictate_kw_row.connect_apply(move |r| {
             let kws: Vec<String> = r
                 .text()
-                .split(|c| c == ',' || c == '，')
+                .split([',', '，'])
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();

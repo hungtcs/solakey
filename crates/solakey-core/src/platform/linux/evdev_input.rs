@@ -93,11 +93,10 @@ pub fn spawn_evdev_reader(
                                     0 => Some(ButtonInputEvent::Released(btn)),
                                     _ => None, // ignore kernel repeat (2); remapper handles hold/long-press
                                 };
-                                if let Some(m) = msg {
-                                    if tx.blocking_send(m).is_err() {
+                                if let Some(m) = msg
+                                    && tx.blocking_send(m).is_err() {
                                         return;
                                     }
-                                }
                             }
                         }
                     }

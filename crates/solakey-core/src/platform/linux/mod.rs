@@ -276,14 +276,12 @@ fn spawn_atvv_supervisor(
                                             break;
                                         }
                                         battery_counter += 1;
-                                        if battery_counter % 12 == 0 {
-                                            if let Some(bat) = client.read_battery().await {
-                                                if last_battery != Some(bat) {
+                                        if battery_counter.is_multiple_of(12)
+                                            && let Some(bat) = client.read_battery().await
+                                                && last_battery != Some(bat) {
                                                     last_battery = Some(bat);
                                                     let _ = voice_tx.send(VoiceTransportMessage::Battery(bat)).await;
                                                 }
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -388,11 +386,10 @@ fn spawn_evdev_supervisor(
                                                     0 => Some(ButtonInputEvent::Released(btn)),
                                                     _ => None,
                                                 };
-                                                if let Some(m) = msg {
-                                                    if input_tx.send(InputTransportMessage::Button(m)).await.is_err() {
+                                                if let Some(m) = msg
+                                                    && input_tx.send(InputTransportMessage::Button(m)).await.is_err() {
                                                         return;
                                                     }
-                                                }
                                             }
                                         }
                                         Err(e) => {

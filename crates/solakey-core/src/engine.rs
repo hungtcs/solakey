@@ -260,8 +260,7 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                         && dictation_pcm.len() >= min_samples
                         && dictation_pcm.len() > last_preedit_len + 1600
                         && !preedit_busy.load(Ordering::Relaxed)
-                    {
-                        if let (Some(rec), Some(inj)) = (recognizer.clone(), text_injector.clone()) {
+                        && let (Some(rec), Some(inj)) = (recognizer.clone(), text_injector.clone()) {
                             let my_gen = dictation_gen.load(Ordering::SeqCst);
                             let gen_ref = dictation_gen.clone();
                             let busy_ref = preedit_busy.clone();
@@ -280,15 +279,13 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                 busy_ref.store(false, Ordering::SeqCst);
                             });
                         }
-                    }
                 }
                 _ = keepalive_interval.tick() => {
-                    if (mic_toggled_on || dictating) && mic_active {
-                        if let Some(ctrl) = &mic_control {
+                    if (mic_toggled_on || dictating) && mic_active
+                        && let Some(ctrl) = &mic_control {
                             debug!("Sending periodic MIC_EXTEND keepalive");
                             let _ = ctrl.extend_mic().await;
                         }
-                    }
                 }
                 Some(voice_msg) = voice_rx.recv() => {
                     match voice_msg {
@@ -334,11 +331,10 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
 
                                     match voice_action {
                                         Action::VoiceHold { also_hold } => {
-                                            if let Some(ctrl) = &mic_control {
-                                                if let Err(e) = ctrl.open_mic().await {
+                                            if let Some(ctrl) = &mic_control
+                                                && let Err(e) = ctrl.open_mic().await {
                                                     warn!("open_mic on START_SEARCH failed: {e}");
                                                 }
-                                            }
                                             if let Some(combo) = also_hold {
                                                 if let Err(e) = key_emitter.press_combo(&combo) {
                                                     warn!("voice companion press_combo failed: {e}");
@@ -766,12 +762,11 @@ async fn set_mic_state(
 ) {
     if want {
         *expecting_host_audio_start = Some(Instant::now());
-        if let Some(ctrl) = mic_control {
-            if let Err(e) = ctrl.open_mic().await {
+        if let Some(ctrl) = mic_control
+            && let Err(e) = ctrl.open_mic().await {
                 *expecting_host_audio_start = None;
                 warn!("open_mic failed: {e}");
             }
-        }
     } else {
         *expecting_host_audio_start = None;
         // Immediately stop local audio pipeline & update UI even if remote delays AUDIO_STOP.
@@ -785,11 +780,10 @@ async fn set_mic_state(
             audio_pipeline.on_stream_stop();
             let _ = event_tx.send(EngineEvent::MicStateChanged { active: false });
         }
-        if let Some(ctrl) = mic_control {
-            if let Err(e) = ctrl.close_mic().await {
+        if let Some(ctrl) = mic_control
+            && let Err(e) = ctrl.close_mic().await {
                 warn!("close_mic failed: {e}");
             }
-        }
     }
 }
 
@@ -835,11 +829,10 @@ fn spawn_segment_commit(
     };
     tokio::task::spawn_blocking(move || match rec.transcribe(sample_rate, &pcm) {
         Ok(text) if !text.is_empty() => {
-            if let Some(inj) = text_injector {
-                if let Err(e) = inj.commit_segment(&text) {
+            if let Some(inj) = text_injector
+                && let Err(e) = inj.commit_segment(&text) {
                     warn!("TextInjector::commit_segment failed: {e}");
                 }
-            }
             let _ = event_tx.send(EngineEvent::TranscriptionCompleted(text));
         }
         Ok(_) => {}
@@ -879,12 +872,11 @@ fn spawn_transcription_and_commit(
             Ok(raw_text) if !raw_text.is_empty() => {
                 let (text, submit_combo) = apply_submit_mode(&raw_text, &submit_mode);
                 if !text.is_empty() {
-                    if let Some(inj) = text_injector {
-                        if let Err(e) = inj.commit_text(&text) {
+                    if let Some(inj) = text_injector
+                        && let Err(e) = inj.commit_text(&text) {
                             warn!("TextInjector::commit_text failed: {e}");
                             let _ = event_tx.send(EngineEvent::Error(format!("输入法上屏失败: {e}")));
                         }
-                    }
                     let _ = event_tx.send(EngineEvent::TranscriptionCompleted(text));
                 } else if let Some(inj) = text_injector {
                     let _ = inj.clear_preedit();
