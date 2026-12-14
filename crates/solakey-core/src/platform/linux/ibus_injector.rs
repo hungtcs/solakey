@@ -110,14 +110,36 @@ impl IbusTextInjector {
 impl TextInjector for IbusTextInjector {
     fn commit_text(&self, text: &str) -> Result<()> {
         if text.is_empty() {
-            return Ok(());
+            return self.clear_preedit();
         }
         let escaped = escape_json_str(text);
         let json = format!(r#"{{"op":"commit","text":"{escaped}"}}"#);
         self.send_json_cmd(&json)?;
         // Wait briefly so ibus-engine-solakey finishes commit + restore before caller exits
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(80));
         Ok(())
+    }
+
+    fn update_preedit(&self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let escaped = escape_json_str(text);
+        let json = format!(r#"{{"op":"preedit","text":"{escaped}"}}"#);
+        self.send_json_cmd(&json)
+    }
+
+    fn commit_segment(&self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let escaped = escape_json_str(text);
+        let json = format!(r#"{{"op":"commit_keep","text":"{escaped}"}}"#);
+        self.send_json_cmd(&json)
+    }
+
+    fn clear_preedit(&self) -> Result<()> {
+        self.send_json_cmd(r#"{"op":"clear"}"#)
     }
 }
 

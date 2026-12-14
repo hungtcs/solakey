@@ -2,6 +2,22 @@ use serde::{Deserialize, Serialize};
 
 use super::key::KeyCombo;
 
+/// How `VoiceDictate` submits text after committing it via the input method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DictationSubmitMode {
+    /// Only commit text; user manually presses Enter / OK button.
+    #[default]
+    Manual,
+    /// Always press `combo` (e.g. `Enter` or `Ctrl+Enter`) shortly after committing text.
+    Always { combo: KeyCombo },
+    /// Trigger `combo` only when the transcription ends with one of `keywords` (stripping the keyword).
+    Keyword {
+        keywords: Vec<String>,
+        combo: KeyCombo,
+    },
+}
+
 /// Action executed when a remote button trigger fires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -21,7 +37,10 @@ pub enum Action {
     /// Toggle the remote microphone open/closed on each click.
     VoiceToggle,
     /// Hold to record speech, transcribe locally (SenseVoice), and commit via native input method (IBus).
-    VoiceDictate,
+    VoiceDictate {
+        #[serde(default)]
+        submit: DictationSubmitMode,
+    },
     /// Switch to the next mapping profile.
     SwitchProfile,
     /// Launch a desktop application (Linux: `.desktop` ID, macOS: bundle ID / app path).

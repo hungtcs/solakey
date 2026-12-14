@@ -33,6 +33,22 @@ pub trait AudioConsumer: Send + Sync {
 /// native OS input method protocols (Linux GNOME: IBus, future: Fcitx5 / macOS).
 pub trait TextInjector: Send + Sync {
     fn commit_text(&self, text: &str) -> Result<()>;
+
+    /// Show live uncommitted preview text at the cursor (e.g. underlined IBus preedit).
+    fn update_preedit(&self, _text: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Commit an intermediate segment during long dictation while keeping the dictation
+    /// input method active for subsequent streaming preedit.
+    fn commit_segment(&self, text: &str) -> Result<()> {
+        self.commit_text(text)
+    }
+
+    /// Clear any active preedit preview and restore the user's normal input method.
+    fn clear_preedit(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Pluggable speech-to-text recognizer (local SenseVoice / Whisper, or future cloud APIs).

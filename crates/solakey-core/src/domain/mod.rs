@@ -3,7 +3,7 @@ pub mod button;
 pub mod config;
 pub mod key;
 
-pub use action::{Action, ButtonBinding};
+pub use action::{Action, ButtonBinding, DictationSubmitMode};
 pub use button::{ButtonInputEvent, RemoteButton};
 pub use config::{AppConfig, AsrConfig, AudioConfig, DeviceConfig, Profile};
 pub use key::{KeyCombo, LogicalKey};

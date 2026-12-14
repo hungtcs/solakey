@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::domain::{Action, ButtonBinding, KeyCombo, Profile, RemoteButton};
+use crate::domain::{Action, ButtonBinding, DictationSubmitMode, KeyCombo, Profile, RemoteButton};
 
 /// Concrete effect requested by the remapper state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +14,7 @@ pub enum RemapEffect {
     OpenMic,
     CloseMic,
     ToggleMic,
-    StartDictation,
+    StartDictation(DictationSubmitMode),
     StopDictation,
     SwitchProfile,
     LaunchApp { app_id: String, display_name: String },
@@ -86,8 +86,8 @@ impl ButtonRemapper {
                     also_hold: also_hold.clone(),
                 });
             }
-            Action::VoiceDictate => {
-                effects.push(RemapEffect::StartDictation);
+            Action::VoiceDictate { submit } => {
+                effects.push(RemapEffect::StartDictation(submit.clone()));
                 hold = Some(ActiveHold::Dictate);
             }
             _ if binding.long_press.is_none() => {
@@ -211,7 +211,9 @@ impl ButtonRemapper {
             Action::HoldKey { combo } => effects.push(RemapEffect::TapKey(combo.clone())),
             Action::VoiceHold { .. } => effects.push(RemapEffect::ToggleMic),
             Action::VoiceToggle => effects.push(RemapEffect::ToggleMic),
-            Action::VoiceDictate => effects.push(RemapEffect::StartDictation),
+            Action::VoiceDictate { submit } => {
+                effects.push(RemapEffect::StartDictation(submit.clone()));
+            }
             Action::SwitchProfile => effects.push(RemapEffect::SwitchProfile),
             Action::LaunchApp {
                 app_id,

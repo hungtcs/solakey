@@ -8,7 +8,7 @@ use gtk4::{Align, Box as GtkBox, Button, Label, Orientation, ScrolledWindow, Str
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use solakey_core::domain::{
-    Action, AppConfig, ButtonBinding, KeyCombo, LogicalKey, RemoteButton,
+    Action, AppConfig, ButtonBinding, DictationSubmitMode, KeyCombo, LogicalKey, RemoteButton,
 };
 
 use crate::app_picker::open_app_picker;
@@ -26,6 +26,20 @@ pub const ACTION_KIND_LABELS: &[&str] = &[
     "运行命令 (Shell)",
 ];
 
+const SUBMIT_MODE_LABELS: &[&str] = &[
+    "仅上屏（手动按 OK 发送）",
+    "自动发送（上屏后自动按快捷键）",
+    "句尾口令触发发送（如说「发送」）",
+];
+
+fn submit_mode_to_index(mode: &DictationSubmitMode) -> u32 {
+    match mode {
+        DictationSubmitMode::Manual => 0,
+        DictationSubmitMode::Always { .. } => 1,
+        DictationSubmitMode::Keyword { .. } => 2,
+    }
+}
+
 pub fn action_to_kind_index(action: &Action) -> u32 {
     match action {
         Action::None => 0,
@@ -33,7 +47,7 @@ pub fn action_to_kind_index(action: &Action) -> u32 {
         Action::HoldKey { .. } => 2,
         Action::VoiceHold { .. } => 3,
         Action::VoiceToggle => 4,
-        Action::VoiceDictate => 5,
+        Action::VoiceDictate { .. } => 5,
         Action::SwitchProfile => 6,
         Action::LaunchApp { .. } => 7,
         Action::RunCommand { .. } => 8,
@@ -50,7 +64,9 @@ pub fn default_action_for_kind(idx: u32) -> Action {
         },
         3 => Action::VoiceHold { also_hold: None },
         4 => Action::VoiceToggle,
-        5 => Action::VoiceDictate,
+        5 => Action::VoiceDictate {
+            submit: DictationSubmitMode::Manual,
+        },
         6 => Action::SwitchProfile,
         7 => Action::LaunchApp {
             app_id: String::new(),
@@ -74,7 +90,11 @@ pub fn format_action_summary(action: &Action) -> String {
             also_hold: Some(combo),
         } => format!("开麦 + {combo}"),
         Action::VoiceToggle => "切换开麦".into(),
-        Action::VoiceDictate => "本地语音输入".into(),
+        Action::VoiceDictate { submit } => match submit {
+            DictationSubmitMode::Manual => "本地语音输入".into(),
+            DictationSubmitMode::Always { combo } => format!("语音输入 · 自动 {combo}"),
+            DictationSubmitMode::Keyword { combo, .. } => format!("语音输入 · 口令 {combo}"),
+        },
         Action::SwitchProfile => "切换方案".into(),
         Action::LaunchApp {
             app_id,
@@ -188,6 +208,19 @@ pub fn open_button_editor<F: Fn(AppConfig, String) + 'static>(
         .build();
     click_group.add(&click_cmd_row);
 
+    // VoiceDictate auto-submit controls
+    let dictate_submit_row = adw::ComboRow::builder()
+        .title("上屏后发送方式")
+        .model(&StringList::new(SUBMIT_MODE_LABELS))
+        .build();
+    click_group.add(&dictate_submit_row);
+
+    let dictate_kw_row = adw::EntryRow::builder()
+        .title("触发口令（逗号分隔，例如：发送, 回车）")
+        .show_apply_button(true)
+        .build();
+    click_group.add(&dictate_kw_row);
+
     outer.append(&click_group);
 
     // === Long press action group ===
@@ -256,6 +289,8 @@ pub fn open_button_editor<F: Fn(AppConfig, String) + 'static>(
         let click_app_row = click_app_row.clone();
         let click_app_label = click_app_label.clone();
         let click_cmd_row = click_cmd_row.clone();
+        let dictate_submit_row = dictate_submit_row.clone();
+        let dictate_kw_row = dictate_kw_row.clone();
         let lp_enable_row = lp_enable_row.clone();
         let lp_kind_row = lp_kind_row.clone();
         let lp_key_row = lp_key_row.clone();
@@ -275,6 +310,8 @@ pub fn open_button_editor<F: Fn(AppConfig, String) + 'static>(
                 .unwrap_or_else(|| ButtonBinding::click_only(Action::None));
 
             click_kind_row.set_selected(action_to_kind_index(&binding.click));
+            dictate_submit_row.set_visible(false);
+            dictate_kw_row.set_visible(false);
             match &binding.click {
                 Action::TapKey { combo } | Action::HoldKey { combo } => {
                     click_key_row.set_visible(true);
@@ -294,6 +331,31 @@ pub fn open_button_editor<F: Fn(AppConfig, String) + 'static>(
                     );
                     click_app_row.set_visible(false);
                     click_cmd_row.set_visible(false);
+                }
+                Action::VoiceDictate { submit } => {
+                    click_app_row.set_visible(false);
+                    click_cmd_row.set_visible(false);
+                    dictate_submit_row.set_visible(true);
+                    dictate_submit_row.set_selected(submit_mode_to_index(submit));
+                    match submit {
+                        DictationSubmitMode::Manual => {
+                            click_key_row.set_visible(false);
+                            dictate_kw_row.set_visible(false);
+                        }
+                        DictationSubmitMode::Always { combo } => {
+                            click_key_row.set_visible(true);
+                            click_key_row.set_title("自动发送按键");
+                            click_key_label.set_text(&combo.to_string());
+                            dictate_kw_row.set_visible(false);
+                        }
+                        DictationSubmitMode::Keyword { keywords, combo } => {
+                            click_key_row.set_visible(true);
+                            click_key_row.set_title("口令触发发送按键");
+                            click_key_label.set_text(&combo.to_string());
+                            dictate_kw_row.set_visible(true);
+                            dictate_kw_row.set_text(&keywords.join(", "));
+                        }
+                    }
                 }
                 Action::LaunchApp {
                     app_id,
@@ -423,13 +485,63 @@ pub fn open_button_editor<F: Fn(AppConfig, String) + 'static>(
         let apply = apply_mutation.clone();
         click_record_btn.connect_clicked(move |btn_w| {
             let apply_cb = apply.clone();
-            open_key_recorder(btn_w, "录制单击快捷键", move |combo| {
+            open_key_recorder(btn_w, "录制快捷键", move |combo| {
                 apply_cb(Box::new(move |b| match &mut b.click {
                     Action::HoldKey { combo: c } => *c = combo,
                     Action::VoiceHold { also_hold } => *also_hold = Some(combo),
+                    Action::VoiceDictate { submit } => match submit {
+                        DictationSubmitMode::Always { combo: c } => *c = combo,
+                        DictationSubmitMode::Keyword { combo: c, .. } => *c = combo,
+                        DictationSubmitMode::Manual => {}
+                    },
                     _ => b.click = Action::TapKey { combo },
                 }));
             });
+        });
+    }
+    {
+        let state = state.clone();
+        let apply = apply_mutation.clone();
+        dictate_submit_row.connect_selected_notify(move |r| {
+            if state.borrow().updating {
+                return;
+            }
+            let mode = match r.selected() {
+                1 => DictationSubmitMode::Always {
+                    combo: KeyCombo::single(LogicalKey::Enter),
+                },
+                2 => DictationSubmitMode::Keyword {
+                    keywords: vec!["发送".into(), "回车".into()],
+                    combo: KeyCombo::single(LogicalKey::Enter),
+                },
+                _ => DictationSubmitMode::Manual,
+            };
+            apply(Box::new(move |b| {
+                b.click = Action::VoiceDictate { submit: mode };
+            }));
+        });
+    }
+    {
+        let apply = apply_mutation.clone();
+        dictate_kw_row.connect_apply(move |r| {
+            let kws: Vec<String> = r
+                .text()
+                .split(|c| c == ',' || c == '，')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            apply(Box::new(move |b| {
+                if let Action::VoiceDictate {
+                    submit: DictationSubmitMode::Keyword { keywords, .. },
+                } = &mut b.click
+                {
+                    *keywords = if kws.is_empty() {
+                        vec!["发送".into(), "回车".into()]
+                    } else {
+                        kws
+                    };
+                }
+            }));
         });
     }
     {

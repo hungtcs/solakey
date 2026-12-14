@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,8 @@ use tracing::{debug, info, warn};
 
 use crate::audio::{AudioPipeline, AtvvEvent};
 use crate::domain::{
-    Action, AppConfig, AudioLevel, ButtonInputEvent, EngineCommand, EngineEvent, EngineSnapshot,
-    KeyCombo, RemoteButton, RemoteDeviceInfo,
+    Action, AppConfig, AudioLevel, ButtonInputEvent, DictationSubmitMode, EngineCommand,
+    EngineEvent, EngineSnapshot, KeyCombo, RemoteButton, RemoteDeviceInfo,
 };
 use crate::remap::{ButtonRemapper, RemapEffect};
 use crate::traits::{KeyEmitter, SpeechRecognizer, TextInjector};
@@ -143,9 +144,15 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
         let mut dictating = false;
         let mut dictation_pcm: Vec<i16> = Vec::new();
         let mut dictation_sr: u32 = 16_000;
+        let mut dictation_submit = DictationSubmitMode::Manual;
+        let dictation_gen = Arc::new(AtomicU64::new(0));
+        let preedit_busy = Arc::new(AtomicBool::new(false));
+        let mut last_preedit_len: usize = 0;
+        let mut trailing_silence_frames: usize = 0;
         let mut voice_companion_hold: Option<KeyCombo> = None;
         let mut tick_interval = tokio::time::interval(Duration::from_millis(30));
-        let mut keepalive_interval = tokio::time::interval(Duration::from_secs(12));
+        let mut preedit_interval = tokio::time::interval(Duration::from_millis(380));
+        let mut keepalive_interval = tokio::time::interval(Duration::from_secs(8));
 
         loop {
             tokio::select! {
@@ -203,6 +210,9 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                         &mut dictating,
                                         &mut dictation_pcm,
                                         dictation_sr,
+                                        &mut dictation_submit,
+                                        &dictation_gen,
+                                        &mut last_preedit_len,
                                         &mut remapper,
                                         &config,
                                         &snapshot,
@@ -232,6 +242,9 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                 &mut dictating,
                                 &mut dictation_pcm,
                                 dictation_sr,
+                                &mut dictation_submit,
+                                &dictation_gen,
+                                &mut last_preedit_len,
                                 &mut remapper,
                                 &config,
                                 &snapshot,
@@ -240,9 +253,39 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                         }
                     }
                 }
+                _ = preedit_interval.tick() => {
+                    // Periodic streaming SenseVoice preedit preview while holding dictation button
+                    let min_samples = (dictation_sr as usize) / 3; // >= 0.33s
+                    if dictating
+                        && dictation_pcm.len() >= min_samples
+                        && dictation_pcm.len() > last_preedit_len + 1600
+                        && !preedit_busy.load(Ordering::Relaxed)
+                    {
+                        if let (Some(rec), Some(inj)) = (recognizer.clone(), text_injector.clone()) {
+                            let my_gen = dictation_gen.load(Ordering::SeqCst);
+                            let gen_ref = dictation_gen.clone();
+                            let busy_ref = preedit_busy.clone();
+                            let pcm_snapshot = dictation_pcm.clone();
+                            let sr = dictation_sr;
+                            last_preedit_len = pcm_snapshot.len();
+                            busy_ref.store(true, Ordering::SeqCst);
+
+                            tokio::task::spawn_blocking(move || {
+                                if let Ok(text) = rec.transcribe(sr, &pcm_snapshot) {
+                                    // Only push preedit if the user is still holding the same dictation session
+                                    if !text.is_empty() && gen_ref.load(Ordering::SeqCst) == my_gen {
+                                        let _ = inj.update_preedit(&text);
+                                    }
+                                }
+                                busy_ref.store(false, Ordering::SeqCst);
+                            });
+                        }
+                    }
+                }
                 _ = keepalive_interval.tick() => {
-                    if mic_toggled_on && mic_active {
+                    if (mic_toggled_on || dictating) && mic_active {
                         if let Some(ctrl) = &mic_control {
+                            debug!("Sending periodic MIC_EXTEND keepalive");
                             let _ = ctrl.extend_mic().await;
                         }
                     }
@@ -312,7 +355,9 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                     Some(RemapEffect::TapKey(combo))
                                                 }
                                                 Action::VoiceToggle => Some(RemapEffect::ToggleMic),
-                                                Action::VoiceDictate => Some(RemapEffect::StartDictation),
+                                                Action::VoiceDictate { submit } => {
+                                                    Some(RemapEffect::StartDictation(submit))
+                                                }
                                                 Action::SwitchProfile => Some(RemapEffect::SwitchProfile),
                                                 Action::LaunchApp { app_id, display_name } => {
                                                     Some(RemapEffect::LaunchApp { app_id, display_name })
@@ -340,6 +385,9 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                     &mut dictating,
                                                     &mut dictation_pcm,
                                                     dictation_sr,
+                                                    &mut dictation_submit,
+                                                    &dictation_gen,
+                                                    &mut last_preedit_len,
                                                     &mut remapper,
                                                     &config,
                                                     &snapshot,
@@ -413,13 +461,17 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                     let _ = event_tx.send(EngineEvent::MicStateChanged { active: true });
                                                 }
                                             }
-                                            Action::VoiceDictate => {
+                                            Action::VoiceDictate { submit } => {
                                                 mic_toggled_on = false;
                                                 toggle_reopen_budget = 0;
                                                 mic_active = true;
                                                 dictating = true;
                                                 dictation_sr = sample_rate;
+                                                dictation_submit = submit;
                                                 dictation_pcm.clear();
+                                                last_preedit_len = 0;
+                                                trailing_silence_frames = 0;
+                                                dictation_gen.fetch_add(1, Ordering::SeqCst);
                                                 snapshot.write().unwrap().mic_active = true;
                                                 audio_pipeline.on_stream_start(sample_rate);
                                                 let _ = event_tx.send(EngineEvent::MicStateChanged { active: true });
@@ -444,7 +496,7 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                     }
                                                     Action::VoiceHold { .. }
                                                     | Action::VoiceToggle
-                                                    | Action::VoiceDictate => unreachable!(),
+                                                    | Action::VoiceDictate { .. } => unreachable!(),
                                                 };
                                                 if let Some(eff) = eff {
                                                     execute_effect(
@@ -461,6 +513,9 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                         &mut dictating,
                                                         &mut dictation_pcm,
                                                         dictation_sr,
+                                                        &mut dictation_submit,
+                                                        &dictation_gen,
+                                                        &mut last_preedit_len,
                                                         &mut remapper,
                                                         &config,
                                                         &snapshot,
@@ -482,12 +537,44 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                 }
                                 AtvvEvent::AudioFrame { samples, .. } => {
                                     if mic_active {
-                                        if dictating {
-                                            dictation_pcm.extend_from_slice(&samples);
-                                        }
                                         let level = audio_pipeline.on_audio_frame(&samples);
                                         snapshot.write().unwrap().last_audio_level = level;
                                         let _ = event_tx.send(EngineEvent::AudioLevelUpdated(level));
+
+                                        if dictating {
+                                            dictation_pcm.extend_from_slice(&samples);
+                                            if level.rms < 0.015 {
+                                                trailing_silence_frames += 1;
+                                            } else {
+                                                trailing_silence_frames = 0;
+                                            }
+
+                                            // Auto-segment long speech before SenseVoice's 30s model window:
+                                            // - Soft split at >= 18s when a natural pause (~360ms silence) occurs
+                                            // - Hard split at >= 26s even without pause
+                                            let soft_samples = (dictation_sr as usize) * 18;
+                                            let hard_samples = (dictation_sr as usize) * 26;
+                                            let should_split = dictation_pcm.len() >= hard_samples
+                                                || (dictation_pcm.len() >= soft_samples
+                                                    && trailing_silence_frames >= 12);
+                                            if should_split {
+                                                info!(
+                                                    "Auto-segmenting long dictation ({:.1}s) to avoid 30s model truncation",
+                                                    dictation_pcm.len() as f64 / dictation_sr as f64
+                                                );
+                                                dictation_gen.fetch_add(1, Ordering::SeqCst);
+                                                last_preedit_len = 0;
+                                                trailing_silence_frames = 0;
+                                                let seg_pcm = std::mem::take(&mut dictation_pcm);
+                                                spawn_segment_commit(
+                                                    seg_pcm,
+                                                    dictation_sr,
+                                                    recognizer.clone(),
+                                                    text_injector.clone(),
+                                                    event_tx.clone(),
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                                 AtvvEvent::AudioStop { .. } => {
@@ -500,12 +587,18 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                     });
                                     if dictating {
                                         dictating = false;
+                                        // Bump generation to invalidate any in-flight streaming preedit update
+                                        dictation_gen.fetch_add(1, Ordering::SeqCst);
+                                        last_preedit_len = 0;
                                         let pcm = std::mem::take(&mut dictation_pcm);
+                                        let submit_mode = std::mem::take(&mut dictation_submit);
                                         spawn_transcription_and_commit(
                                             pcm,
                                             dictation_sr,
+                                            submit_mode,
                                             recognizer.clone(),
                                             text_injector.clone(),
+                                            key_emitter.clone(),
                                             event_tx.clone(),
                                         );
                                     }
@@ -671,20 +764,82 @@ async fn set_mic_state(
     }
 }
 
-fn spawn_transcription_and_commit(
+/// Resolve final text to commit and optional auto-submit key combo based on `DictationSubmitMode`.
+pub fn apply_submit_mode(
+    raw_text: &str,
+    mode: &DictationSubmitMode,
+) -> (String, Option<KeyCombo>) {
+    let trimmed = raw_text.trim();
+    match mode {
+        DictationSubmitMode::Manual => (trimmed.to_string(), None),
+        DictationSubmitMode::Always { combo } => (trimmed.to_string(), Some(combo.clone())),
+        DictationSubmitMode::Keyword { keywords, combo } => {
+            // Strip trailing punctuation/whitespace before matching suffix keywords (e.g. "发送。")
+            let punct = ['。', '，', ',', '.', '!', '！', '?', '？', ' ', '\t'];
+            let core = trimmed.trim_end_matches(punct);
+            for kw in keywords {
+                let kw = kw.trim();
+                if kw.is_empty() {
+                    continue;
+                }
+                if let Some(prefix) = core.strip_suffix(kw) {
+                    let cleaned = prefix.trim_end_matches(punct).trim().to_string();
+                    return (cleaned, Some(combo.clone()));
+                }
+            }
+            (trimmed.to_string(), None)
+        }
+    }
+}
+
+/// Transcribe and commit an intermediate segment during long dictation,
+/// keeping the IBus dictation engine active for the next segment's streaming preedit.
+fn spawn_segment_commit(
     pcm: Vec<i16>,
     sample_rate: u32,
     recognizer: Option<Arc<dyn SpeechRecognizer>>,
     text_injector: Option<Arc<dyn TextInjector>>,
     event_tx: broadcast::Sender<EngineEvent>,
 ) {
-    // Ignore very short accidental clicks (< 150ms)
+    let Some(rec) = recognizer else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || match rec.transcribe(sample_rate, &pcm) {
+        Ok(text) if !text.is_empty() => {
+            if let Some(inj) = text_injector {
+                if let Err(e) = inj.commit_segment(&text) {
+                    warn!("TextInjector::commit_segment failed: {e}");
+                }
+            }
+            let _ = event_tx.send(EngineEvent::TranscriptionCompleted(text));
+        }
+        Ok(_) => {}
+        Err(e) => warn!("Segment ASR failed: {e}"),
+    });
+}
+
+fn spawn_transcription_and_commit(
+    pcm: Vec<i16>,
+    sample_rate: u32,
+    submit_mode: DictationSubmitMode,
+    recognizer: Option<Arc<dyn SpeechRecognizer>>,
+    text_injector: Option<Arc<dyn TextInjector>>,
+    key_emitter: Arc<dyn KeyEmitter>,
+    event_tx: broadcast::Sender<EngineEvent>,
+) {
+    // Ignore very short accidental clicks (< 150ms), clearing any preedit if shown
     if pcm.len() < (sample_rate as usize / 7) {
         debug!("Dictation clip too short ({} samples), skipping ASR", pcm.len());
+        if let Some(inj) = text_injector {
+            let _ = inj.clear_preedit();
+        }
         return;
     }
     let Some(rec) = recognizer else {
         warn!("VoiceDictate triggered but no local SpeechRecognizer is loaded");
+        if let Some(inj) = text_injector {
+            let _ = inj.clear_preedit();
+        }
         let _ = event_tx.send(EngineEvent::Error(
             "本地语音模型未加载，请先下载 SenseVoice 模型".into(),
         ));
@@ -692,18 +847,40 @@ fn spawn_transcription_and_commit(
     };
     tokio::task::spawn_blocking(move || {
         match rec.transcribe(sample_rate, &pcm) {
-            Ok(text) if !text.is_empty() => {
-                if let Some(inj) = text_injector {
-                    if let Err(e) = inj.commit_text(&text) {
-                        warn!("TextInjector::commit_text failed: {e}");
-                        let _ = event_tx.send(EngineEvent::Error(format!("输入法上屏失败: {e}")));
+            Ok(raw_text) if !raw_text.is_empty() => {
+                let (text, submit_combo) = apply_submit_mode(&raw_text, &submit_mode);
+                if !text.is_empty() {
+                    if let Some(inj) = text_injector {
+                        if let Err(e) = inj.commit_text(&text) {
+                            warn!("TextInjector::commit_text failed: {e}");
+                            let _ = event_tx.send(EngineEvent::Error(format!("输入法上屏失败: {e}")));
+                        }
+                    }
+                    let _ = event_tx.send(EngineEvent::TranscriptionCompleted(text));
+                } else if let Some(inj) = text_injector {
+                    let _ = inj.clear_preedit();
+                }
+
+                if let Some(combo) = submit_combo {
+                    // Brief settle delay so target app finishes absorbing IBus commit_text before submit key
+                    std::thread::sleep(Duration::from_millis(65));
+                    info!("VoiceDictate auto-submitting via {combo}");
+                    if let Err(e) = key_emitter.tap_combo(&combo) {
+                        warn!("auto-submit tap_combo failed: {e}");
                     }
                 }
-                let _ = event_tx.send(EngineEvent::TranscriptionCompleted(text));
             }
-            Ok(_) => debug!("ASR returned empty transcription"),
+            Ok(_) => {
+                debug!("ASR returned empty transcription");
+                if let Some(inj) = text_injector {
+                    let _ = inj.clear_preedit();
+                }
+            }
             Err(e) => {
                 warn!("ASR transcription failed: {e}");
+                if let Some(inj) = text_injector {
+                    let _ = inj.clear_preedit();
+                }
                 let _ = event_tx.send(EngineEvent::Error(format!("语音识别失败: {e}")));
             }
         }
@@ -725,6 +902,9 @@ async fn execute_effect(
     dictating: &mut bool,
     dictation_pcm: &mut Vec<i16>,
     dictation_sr: u32,
+    dictation_submit: &mut DictationSubmitMode,
+    dictation_gen: &Arc<AtomicU64>,
+    last_preedit_len: &mut usize,
     remapper: &mut ButtonRemapper,
     config: &Arc<RwLock<AppConfig>>,
     snapshot: &Arc<RwLock<EngineSnapshot>>,
@@ -737,7 +917,7 @@ async fn execute_effect(
         RemapEffect::OpenMic => "Open Mic".into(),
         RemapEffect::CloseMic => "Close Mic".into(),
         RemapEffect::ToggleMic => "Toggle Mic".into(),
-        RemapEffect::StartDictation => "Start Voice Dictation".into(),
+        RemapEffect::StartDictation(_) => "Start Voice Dictation".into(),
         RemapEffect::StopDictation => "Stop Voice Dictation".into(),
         RemapEffect::SwitchProfile => "Switch Profile".into(),
         RemapEffect::LaunchApp {
@@ -810,9 +990,12 @@ async fn execute_effect(
                 event_tx,
             ).await;
         }
-        RemapEffect::StartDictation => {
+        RemapEffect::StartDictation(submit_mode) => {
             *dictating = true;
+            *dictation_submit = submit_mode;
             dictation_pcm.clear();
+            *last_preedit_len = 0;
+            dictation_gen.fetch_add(1, Ordering::SeqCst);
             set_mic_state(
                 true,
                 mic_control,
@@ -826,6 +1009,8 @@ async fn execute_effect(
         RemapEffect::StopDictation => {
             let was_dictating = *dictating;
             *dictating = false;
+            dictation_gen.fetch_add(1, Ordering::SeqCst);
+            *last_preedit_len = 0;
             set_mic_state(
                 false,
                 mic_control,
@@ -837,11 +1022,14 @@ async fn execute_effect(
             ).await;
             if was_dictating {
                 let pcm = std::mem::take(dictation_pcm);
+                let submit_mode = std::mem::take(dictation_submit);
                 spawn_transcription_and_commit(
                     pcm,
                     dictation_sr,
+                    submit_mode,
                     recognizer.clone(),
                     text_injector.clone(),
+                    key_emitter.clone(),
                     event_tx.clone(),
                 );
             }
@@ -1063,5 +1251,20 @@ mod tests {
         );
 
         let _ = handle.send_command(EngineCommand::Shutdown).await;
+    }
+
+    #[test]
+    fn keyword_submit_strips_suffix_and_punctuation() {
+        let mode = DictationSubmitMode::Keyword {
+            keywords: vec!["发送".into(), "回车".into()],
+            combo: KeyCombo::single(LogicalKey::Enter),
+        };
+        let (text, combo) = apply_submit_mode("帮我重构一下代码，发送。", &mode);
+        assert_eq!(text, "帮我重构一下代码");
+        assert_eq!(combo, Some(KeyCombo::single(LogicalKey::Enter)));
+
+        let (text2, combo2) = apply_submit_mode("这句话不发。", &mode);
+        assert_eq!(text2, "这句话不发。");
+        assert_eq!(combo2, None);
     }
 }

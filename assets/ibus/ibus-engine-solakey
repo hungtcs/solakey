@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
-"""Minimal IBus Engine for SolaKey voice text commitment on GNOME Wayland.
+"""Minimal IBus Engine for SolaKey streaming voice preedit & text commitment on GNOME Wayland.
 
-Dynamically registers the `solakey` IBus engine with the running ibus-daemon
-(no sudo or ibus restart required) and listens on `$XDG_RUNTIME_DIR/solakey-ibus.sock`
-for newline-delimited JSON commands:
-  {"op": "commit", "text": "..."}
-  {"op": "preedit", "text": "..."}
-  {"op": "clear"}
-
-On `commit`, automatically remembers the current global IBus engine (e.g. `rime`),
-switches to `solakey`, commits UTF-8 via native `IBus.Engine.commit_text()`,
-and restores the previous engine immediately afterward.
+Listens on `$XDG_RUNTIME_DIR/solakey-ibus.sock` for newline-delimited JSON commands:
+  {"op": "preedit", "text": "..."}  -> switch to `solakey` if needed and show live underlined preview
+  {"op": "commit",  "text": "..."}  -> clear preedit, commit final UTF-8 text, and restore previous engine
+  {"op": "clear"}                   -> clear preedit and restore previous engine
 """
 
 import json
@@ -41,16 +35,19 @@ SOCK_PATH = os.path.join(
 
 _bus = None
 _active_engine = None
+_pending_preedit = None
 _pending_commits = []
 _restore_engine_name = None
+_switching = False
 _lock = threading.Lock()
 
 
 def _schedule_restore():
-    global _restore_engine_name
+    global _restore_engine_name, _switching
     with _lock:
         target = _restore_engine_name
         _restore_engine_name = None
+        _switching = False
     if target and target != ENGINE_NAME and _bus is not None:
         def _do_restore():
             try:
@@ -63,6 +60,38 @@ def _schedule_restore():
         GLib.timeout_add(35, _do_restore)
 
 
+def _ensure_engine_active_async():
+    """Remember current global IBus engine and switch to `solakey` asynchronously."""
+    global _switching
+    if _bus is None:
+        return
+    with _lock:
+        if _active_engine is not None or _switching:
+            return
+        _switching = True
+
+    def _on_get_engine(_bus_obj, res):
+        global _restore_engine_name
+        prev_name = None
+        try:
+            cur = _bus.get_global_engine_async_finish(res)
+            prev_name = cur.get_name() if cur is not None else None
+        except Exception:
+            prev_name = None
+
+        with _lock:
+            if _restore_engine_name is None:
+                if prev_name and prev_name != ENGINE_NAME:
+                    _restore_engine_name = prev_name
+                else:
+                    _restore_engine_name = "xkb:us::eng"
+
+        logging.info("Switching engine async -> %s (prev=%s)", ENGINE_NAME, prev_name)
+        _bus.set_global_engine_async(ENGINE_NAME, -1, None, None, None)
+
+    _bus.get_global_engine_async(-1, None, _on_get_engine)
+
+
 class SolaKeyEngine(IBus.Engine):
     __gtype_name__ = "SolaKeyEngine"
 
@@ -70,15 +99,21 @@ class SolaKeyEngine(IBus.Engine):
         super().__init__(**kwargs)
 
     def _flush_pending(self):
-        global _active_engine
+        global _active_engine, _pending_preedit, _switching
         with _lock:
             _active_engine = self
-            pending = list(_pending_commits)
+            _switching = False
+            commits = list(_pending_commits)
             _pending_commits.clear()
-        if pending:
-            for text in pending:
+            preedit = _pending_preedit
+            _pending_preedit = None
+
+        if commits:
+            for text in commits:
                 self.commit_utf8(text)
             _schedule_restore()
+        elif preedit is not None:
+            self.show_preedit(preedit)
 
     def do_enable(self):
         logging.info("do_enable fired")
@@ -109,76 +144,62 @@ class SolaKeyEngine(IBus.Engine):
     def show_preedit(self, text: str):
         if text:
             t = IBus.Text.new_from_string(text)
+            # Add single underline attribute so user clearly sees live streaming preview
+            attr = IBus.attr_underline_new(IBus.AttrUnderline.SINGLE, 0, len(text))
+            t.append_attribute(attr.get_attr_type(), attr.get_value(), attr.get_start_index(), attr.get_end_index())
             self.update_preedit_text(t, len(text), True)
         else:
             self.hide_preedit_text()
 
 
 def _dispatch_ipc(cmd: dict):
-    global _restore_engine_name
+    global _pending_preedit
     op = cmd.get("op")
     text = cmd.get("text", "")
 
-    if op == "commit" and text:
-        logging.info("IPC commit received: %r (active_engine=%s)", text, _active_engine is not None)
+    if op == "preedit" and text:
         with _lock:
             eng = _active_engine
-            if eng is not None:
-                eng.commit_utf8(text)
-                should_switch = False
-            else:
-                _pending_commits.append(text)
-                should_switch = True
-
-        if should_switch and _bus is not None:
-            # Query current engine and switch asynchronously so we NEVER deadlock the GLib main loop!
-            def _on_get_engine(_bus_obj, res):
-                global _restore_engine_name
-                prev_name = None
-                try:
-                    cur = _bus.get_global_engine_async_finish(res)
-                    prev_name = cur.get_name() if cur is not None else None
-                except Exception:
-                    prev_name = None
-
-                with _lock:
-                    if prev_name and prev_name != ENGINE_NAME:
-                        _restore_engine_name = prev_name
-                    else:
-                        _restore_engine_name = "xkb:us::eng"
-
-                logging.info("Switching engine async -> %s (prev=%s)", ENGINE_NAME, prev_name)
-                _bus.set_global_engine_async(ENGINE_NAME, -1, None, None, None)
-
-            _bus.get_global_engine_async(-1, None, _on_get_engine)
-
-            # Fallback timer in case engine was already active/enabled and do_enable didn't re-fire
-            def _fallback_flush():
-                with _lock:
-                    e = _active_engine
-                    pending = list(_pending_commits)
-                    if e is not None and pending:
-                        _pending_commits.clear()
-                    else:
-                        e = None
-                if e is not None:
-                    for t in pending:
-                        e.commit_utf8(t)
-                    _schedule_restore()
-                return False
-
-            GLib.timeout_add(80, _fallback_flush)
-
-    elif op == "preedit":
-        with _lock:
-            eng = _active_engine
+            if eng is None:
+                _pending_preedit = text
         if eng is not None:
             eng.show_preedit(text)
+        else:
+            _ensure_engine_active_async()
+
+    elif op == "commit_keep" and text:
+        logging.info("IPC commit_keep received: %r (active_engine=%s)", text, _active_engine is not None)
+        with _lock:
+            _pending_preedit = None
+            eng = _active_engine
+            if eng is None:
+                _pending_commits.append(text)
+        if eng is not None:
+            eng.commit_utf8(text)
+        else:
+            _ensure_engine_active_async()
+
+    elif op == "commit" and text:
+        logging.info("IPC commit received: %r (active_engine=%s)", text, _active_engine is not None)
+        with _lock:
+            _pending_preedit = None
+            eng = _active_engine
+            if eng is None:
+                _pending_commits.append(text)
+        if eng is not None:
+            eng.commit_utf8(text)
+            _schedule_restore()
+        else:
+            _ensure_engine_active_async()
+
     elif op == "clear":
         with _lock:
+            _pending_preedit = None
+            _pending_commits.clear()
             eng = _active_engine
         if eng is not None:
             eng.hide_preedit_text()
+            _schedule_restore()
 
     return False
 

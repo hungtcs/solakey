@@ -320,8 +320,9 @@ impl BluezAtvvClient {
                                 }
                             }
                             ControlCmd::ExtendMic => {
-                                debug!("Sending MIC_EXTEND: [0e]");
-                                let _ = tx_char.write(&[0x0E]).await;
+                                let ext: &[u8] = if is_v1 { &[0x0E, 0x00] } else { &[0x0E] };
+                                debug!("Sending MIC_EXTEND: {:02x?}", ext);
+                                let _ = tx_char.write(ext).await;
                             }
                         }
                     }
