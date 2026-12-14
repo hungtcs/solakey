@@ -7,6 +7,7 @@ cargo build --release -p solakey-gtk
 echo "Installing user binary, desktop entry, and icon..."
 install -Dm755 target/release/solakey "$HOME/.local/bin/solakey"
 install -Dm644 assets/io.github.hungtcs.SolaKey.desktop "$HOME/.local/share/applications/io.github.hungtcs.SolaKey.desktop"
+sed -i "s|^Exec=solakey$|Exec=$HOME/.local/bin/solakey|" "$HOME/.local/share/applications/io.github.hungtcs.SolaKey.desktop"
 install -Dm644 assets/icons/io.github.hungtcs.SolaKey.svg "$HOME/.local/share/icons/hicolor/scalable/apps/io.github.hungtcs.SolaKey.svg"
 
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then

@@ -1,9 +1,9 @@
 # nFPM configuration for building .deb, .rpm, and Arch .pkg.tar.zst packages
 # Docs: https://nfpm.goreleaser.com/configuration/
 name: "solakey"
-arch: "${ARCH:-amd64}"
+arch: "${ARCH}"
 platform: "linux"
-version: "${VERSION:-0.1.0}"
+version: "${VERSION}"
 release: "1"
 section: "utils"
 priority: "optional"
