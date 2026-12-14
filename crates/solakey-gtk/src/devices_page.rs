@@ -9,12 +9,14 @@ use gtk4::{
 use libadwaita as adw;
 use solakey_core::domain::EngineSnapshot;
 
+use crate::ibus_setup::{IbusSetupStatus, check_ibus_setup, enable_gnome_ibus_source};
 use crate::remote_canvas::RemoteCanvas;
 
 #[derive(Clone)]
 pub struct DevicesPage {
     pub nav_page: adw::NavigationPage,
     model_banner: adw::Banner,
+    ibus_banner: adw::Banner,
     thumb_canvas: RemoteCanvas,
     device_name_label: Label,
     status_badge: Label,
@@ -32,11 +34,19 @@ impl DevicesPage {
         let title = adw::WindowTitle::new("SolaKey", "蓝牙语音遥控器控制台");
         header.set_title_widget(Some(&title));
 
-        // Primary GNOME menu (Model Manager + Autostart toggle + Quit)
+        // Primary GNOME menu (Preferences + Model Manager + Autostart + About + Quit)
         let menu = gio::Menu::new();
-        menu.append(Some("本地语音模型管理…"), Some("app.open-models"));
-        menu.append(Some("开机自动启动（后台运行）"), Some("app.toggle-autostart"));
-        menu.append(Some("退出 SolaKey"), Some("app.quit"));
+        let sec_tools = gio::Menu::new();
+        sec_tools.append(Some("偏好设置…"), Some("app.open-preferences"));
+        sec_tools.append(Some("本地语音模型管理…"), Some("app.open-models"));
+        sec_tools.append(Some("开机自动启动（后台运行）"), Some("app.toggle-autostart"));
+        menu.append_section(None, &sec_tools);
+
+        let sec_app = gio::Menu::new();
+        sec_app.append(Some("关于 SolaKey"), Some("app.about"));
+        sec_app.append(Some("退出 SolaKey"), Some("app.quit"));
+        menu.append_section(None, &sec_app);
+
         let menu_btn = MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .menu_model(&menu)
@@ -51,6 +61,23 @@ impl DevicesPage {
             .revealed(solakey_core::asr::SenseVoiceRecognizer::discover_default_model_dir().is_none())
             .build();
         model_banner.connect_button_clicked(move |_| on_open_models());
+
+        // GNOME IBus input-source banner (shown if component is installed but not yet added to GNOME sources)
+        let ibus_banner = adw::Banner::builder()
+            .title("尚未将 SolaKey 语音输入法加入 GNOME 输入源，启用后语音听写即可自动上屏")
+            .button_label("一键启用")
+            .revealed(check_ibus_setup() == IbusSetupStatus::NeedsGnomeSource)
+            .build();
+        {
+            let banner_ref = ibus_banner.clone();
+            ibus_banner.connect_button_clicked(move |_| match enable_gnome_ibus_source() {
+                Ok(()) => banner_ref.set_revealed(false),
+                Err(e) => {
+                    tracing::warn!("Failed to enable GNOME IBus source: {e}");
+                    banner_ref.set_title(&format!("启用失败：{e}"));
+                }
+            });
+        }
 
         // Scrolled container with centered AdwClamp
         let scroll = ScrolledWindow::new();
@@ -188,6 +215,7 @@ impl DevicesPage {
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&model_banner);
+        toolbar.add_top_bar(&ibus_banner);
         toolbar.set_content(Some(&scroll));
 
         let nav_page = adw::NavigationPage::builder()
@@ -199,6 +227,7 @@ impl DevicesPage {
         Self {
             nav_page,
             model_banner,
+            ibus_banner,
             thumb_canvas,
             device_name_label,
             status_badge,
@@ -212,6 +241,8 @@ impl DevicesPage {
         let missing =
             solakey_core::asr::SenseVoiceRecognizer::discover_default_model_dir().is_none();
         self.model_banner.set_revealed(missing);
+        self.ibus_banner
+            .set_revealed(check_ibus_setup() == IbusSetupStatus::NeedsGnomeSource);
     }
 
     pub fn update_from_snapshot(&self, snap: &EngineSnapshot) {

@@ -71,6 +71,19 @@ pub fn open_profile_manager<F: Fn(AppConfig, String) + 'static>(
     let list_container = GtkBox::new(Orientation::Vertical, 0);
     outer.append(&list_container);
 
+    // === Restore built-in default profiles ===
+    let reset_group = adw::PreferencesGroup::new();
+    let reset_row = adw::ActionRow::builder()
+        .title("恢复内置默认方案")
+        .subtitle("重新导入内置的 Vibe Coding / Media 方案（会覆盖同名方案，其他自定义方案不受影响）")
+        .build();
+    let reset_btn = Button::with_label("恢复默认");
+    reset_btn.set_valign(Align::Center);
+    reset_btn.add_css_class("destructive-action");
+    reset_row.add_suffix(&reset_btn);
+    reset_group.add(&reset_row);
+    outer.append(&reset_group);
+
     scroll.set_child(Some(&outer));
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
@@ -306,6 +319,55 @@ pub fn open_profile_manager<F: Fn(AppConfig, String) + 'static>(
     {
         let hc = handle_create.clone();
         dup_btn.connect_clicked(move |_| hc(true));
+    }
+
+    // Wire Restore Defaults with confirmation AlertDialog
+    {
+        let dlg_ref = dialog.clone();
+        let cfg_st = cfg_state.clone();
+        let save_cb = on_save.clone();
+        let rebuild = rebuild_list.clone();
+        let err_lbl = error_label.clone();
+        reset_btn.connect_clicked(move |_| {
+            let alert = adw::AlertDialog::builder()
+                .heading("恢复内置默认方案？")
+                .body("将恢复内置的「Vibe Coding」与「Media」方案（同名方案会被重置，其他自定义方案保持不变）。")
+                .build();
+            alert.add_responses(&[("cancel", "取消"), ("restore", "确认恢复")]);
+            alert.set_response_appearance("restore", adw::ResponseAppearance::Destructive);
+            alert.set_default_response(Some("cancel"));
+            alert.set_close_response("cancel");
+
+            let cfg_st = cfg_st.clone();
+            let save_cb = save_cb.clone();
+            let rebuild = rebuild.clone();
+            let err_lbl = err_lbl.clone();
+            alert.connect_response(None, move |_, resp| {
+                if resp != "restore" {
+                    return;
+                }
+                err_lbl.set_visible(false);
+                let defaults = AppConfig::default().profiles;
+                let updated = {
+                    let mut c = cfg_st.borrow_mut();
+                    for def_prof in defaults {
+                        if let Some(existing) =
+                            c.profiles.iter_mut().find(|p| p.name == def_prof.name)
+                        {
+                            existing.bindings = def_prof.bindings;
+                        } else {
+                            c.profiles.push(def_prof);
+                        }
+                    }
+                    c.clone()
+                };
+                save_cb(updated, "已恢复内置默认方案".into());
+                if let Some(f) = rebuild.borrow().as_ref() {
+                    f();
+                }
+            });
+            alert.present(Some(&dlg_ref));
+        });
     }
 
     if let Some(f) = rebuild_list.borrow().as_ref() {

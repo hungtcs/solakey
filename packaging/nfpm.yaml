@@ -10,8 +10,9 @@ priority: "optional"
 maintainer: "hungtcs <hungtcs@users.noreply.github.com>"
 description: |
   SolaKey — Bluetooth Voice Remote Controller for Linux (Wayland / GNOME).
-  Remaps Google TV / ATVV Bluetooth remotes via evdev + uinput and exposes
-  the remote's built-in microphone as a native PipeWire virtual microphone.
+  Remaps Google TV / ATVV Bluetooth remotes via evdev + uinput, exposes the
+  remote's microphone as a native PipeWire virtual microphone, and provides
+  local offline voice dictation (SenseVoice) via native GNOME IBus.
 homepage: "https://github.com/hungtcs/solakey"
 license: "MIT"
 

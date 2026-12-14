@@ -27,6 +27,7 @@ jobs:
             libdbus-1-dev \
             libclang-dev \
             clang \
+            cmake \
             g++ \
             ca-certificates \
             curl

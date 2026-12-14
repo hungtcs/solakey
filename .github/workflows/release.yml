@@ -46,6 +46,7 @@ jobs:
             libdbus-1-dev \
             libclang-dev \
             clang \
+            cmake \
             g++ \
             ca-certificates \
             curl
@@ -109,6 +110,7 @@ jobs:
             gcc-c++ \
             clang \
             clang-devel \
+            cmake \
             pkgconf-pkg-config \
             gtk4-devel \
             libadwaita-devel \

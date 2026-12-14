@@ -2,9 +2,11 @@ mod app_picker;
 mod button_editor;
 mod detail_page;
 mod devices_page;
+mod ibus_setup;
 mod key_recorder;
 mod model_dialog;
 mod notify;
+mod preferences_dialog;
 mod profile_dialog;
 mod remote_canvas;
 mod tray;
@@ -19,7 +21,7 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
-use libadwaita::prelude::AdwApplicationWindowExt;
+use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt};
 use solakey_core::domain::{AppConfig, EngineCommand, EngineEvent};
 use solakey_core::platform::linux::{LinuxEngineSession, start_linux_engine};
 use tracing::{error, info};
@@ -30,6 +32,32 @@ use crate::devices_page::DevicesPage;
 use crate::tray::{TrayAction, TrayController, TrayState};
 
 const APP_ID: &str = "io.github.hungtcs.SolaKey";
+const APP_ICON_SVG: &str = include_str!("../../../assets/icons/io.github.hungtcs.SolaKey.svg");
+
+/// Ensure the `io.github.hungtcs.SolaKey` icon is discoverable by GTK's `IconTheme`
+/// even when running uninstalled (e.g. `./target/debug/solakey` during development).
+fn ensure_app_icon_registered() {
+    let Some(display) = gtk4::gdk::Display::default() else {
+        return;
+    };
+    let theme = gtk4::IconTheme::for_display(&display);
+    if theme.has_icon(APP_ID) {
+        return;
+    }
+
+    let base_dir = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("solakey-icons");
+    let apps_dir = base_dir.join("hicolor").join("scalable").join("apps");
+    if fs::create_dir_all(&apps_dir).is_ok() {
+        let themed_svg = apps_dir.join(format!("{APP_ID}.svg"));
+        let unthemed_svg = base_dir.join(format!("{APP_ID}.svg"));
+        let _ = fs::write(&themed_svg, APP_ICON_SVG);
+        let _ = fs::write(&unthemed_svg, APP_ICON_SVG);
+        theme.add_search_path(&base_dir);
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "solakey", about = "SolaKey — Bluetooth Voice Remote Controller for Linux")]
@@ -151,6 +179,7 @@ fn main() -> anyhow::Result<()> {
         let tray_rx_h = tray_rx_holder.clone();
         let hold_ref = hold_guard.clone();
         let win_ref = main_window_ref.clone();
+        let autostart_act = autostart_action.clone();
 
         app.connect_activate(move |app| {
             if let Some(win) = win_ref.borrow().as_ref() {
@@ -161,6 +190,8 @@ fn main() -> anyhow::Result<()> {
 
             // Hold application so hiding the window keeps background remapping & virtual mic alive
             *hold_ref.borrow_mut() = Some(app.hold());
+
+            ensure_app_icon_registered();
 
             let nav_view = adw::NavigationView::new();
 
@@ -206,6 +237,64 @@ fn main() -> anyhow::Result<()> {
                 });
             }
             app.add_action(&open_models_action);
+
+            // Register app.open-preferences action (<Primary>comma)
+            let open_prefs_action = gio::SimpleAction::new("open-preferences", None);
+            {
+                let win_ref = win_ref.clone();
+                let eng_ref = engine.clone();
+                let cfg_p = cfg_path.clone();
+                let rt_ref = rt_h.clone();
+                let dp_holder = devices_page_holder.clone();
+                let autostart_a = autostart_act.clone();
+                open_prefs_action.connect_activate(move |_, _| {
+                    if let Some(win) = win_ref.borrow().as_ref() {
+                        let dp_h = dp_holder.clone();
+                        let as_act = autostart_a.clone();
+                        preferences_dialog::open_preferences_dialog(
+                            win,
+                            eng_ref.clone(),
+                            cfg_p.clone(),
+                            rt_ref.clone(),
+                            is_autostart_enabled(),
+                            move |enable| {
+                                set_autostart_enabled(enable)?;
+                                as_act.set_state(&enable.to_variant());
+                                Ok(())
+                            },
+                            move || {
+                                if let Some(dp) = dp_h.borrow().as_ref() {
+                                    dp.refresh_model_banner();
+                                }
+                            },
+                        );
+                    }
+                });
+            }
+            app.add_action(&open_prefs_action);
+            app.set_accels_for_action("app.open-preferences", &["<Primary>comma"]);
+
+            // Register app.about action (AdwAboutDialog)
+            let about_action = gio::SimpleAction::new("about", None);
+            {
+                let win_ref = win_ref.clone();
+                about_action.connect_activate(move |_, _| {
+                    if let Some(win) = win_ref.borrow().as_ref() {
+                        let about = adw::AboutDialog::builder()
+                            .application_name("SolaKey")
+                            .application_icon(APP_ID)
+                            .version(env!("CARGO_PKG_VERSION"))
+                            .developer_name("hungtcs")
+                            .website("https://github.com/hungtcs/solakey")
+                            .issue_url("https://github.com/hungtcs/solakey/issues")
+                            .license_type(gtk4::License::MitX11)
+                            .comments("适用于 Linux Wayland (GNOME) 的蓝牙语音遥控器按键映射、PipeWire 虚拟麦克风与本地离线语音输入工具。")
+                            .build();
+                        about.present(Some(win));
+                    }
+                });
+            }
+            app.add_action(&about_action);
 
             nav_view.add(&devices_page.nav_page);
 
