@@ -3,11 +3,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
+use solakey_core::asr::SenseVoiceRecognizer;
 use solakey_core::audio::AtvvEvent;
 use solakey_core::domain::{AppConfig, EngineEvent};
 use solakey_core::platform::linux::atvv_bluez::{BluezAtvvClient, discover_atvv_devices};
 use solakey_core::platform::linux::evdev_input::{discover_bluetooth_inputs, map_evdev_key, open_device};
+use solakey_core::platform::linux::ibus_injector::IbusTextInjector;
 use solakey_core::platform::linux::start_linux_engine;
+use solakey_core::traits::{SpeechRecognizer, TextInjector};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -57,8 +60,23 @@ enum Commands {
         #[arg(long)]
         no_grab: bool,
     },
-    /// Probe ATVV MIC_OPEN mode bytes (0x00..0x03) and MIC_CLOSE behavior on real hardware
+    /// Verify ATVV open/close mic behavior on real hardware
     ProbeModes,
+    /// Test native IBus text commitment
+    TestIbus {
+        /// Text to commit into the currently focused window
+        #[arg(short, long, default_value = "你好 SolaKey！这是标准 IBus 输入法上屏测试。")]
+        text: String,
+        /// Seconds to wait before committing so you can focus a target window
+        #[arg(short, long, default_value_t = 3)]
+        delay_secs: u64,
+    },
+    /// Benchmark local SenseVoice-Small ASR on a WAV file
+    TestAsr {
+        /// Path to 16kHz mono 16-bit WAV file (uses model's test_wavs/zh.wav if omitted)
+        #[arg(short, long)]
+        wav: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -85,7 +103,45 @@ async fn main() -> Result<()> {
             no_grab,
         } => cmd_run(config, no_mic, no_grab).await,
         Commands::ProbeModes => cmd_probe_modes().await,
+        Commands::TestIbus { text, delay_secs } => cmd_test_ibus(text, delay_secs),
+        Commands::TestAsr { wav } => cmd_test_asr(wav),
     }
+}
+
+fn cmd_test_ibus(text: String, delay_secs: u64) -> Result<()> {
+    let injector = IbusTextInjector::start_or_connect()?;
+    println!("IBus engine helper ready! Focus any text input (VS Code / terminal / browser)...");
+    for i in (1..=delay_secs).rev() {
+        println!("  Committing in {i}s...");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    println!("Committing: \"{text}\"");
+    injector.commit_text(&text)?;
+    println!("Done! Previous IBus engine restored.");
+    Ok(())
+}
+
+fn cmd_test_asr(wav: Option<PathBuf>) -> Result<()> {
+    let model_dir = SenseVoiceRecognizer::discover_default_model_dir()
+        .ok_or_else(|| anyhow!("no SenseVoice model found under ~/.local/share/solakey/models/"))?;
+    let wav_path = wav.unwrap_or_else(|| model_dir.join("test_wavs").join("zh.wav"));
+
+    let mut reader = hound::WavReader::open(&wav_path)
+        .with_context(|| format!("failed to open WAV {}", wav_path.display()))?;
+    let spec = reader.spec();
+    let samples: Vec<i16> = reader.samples::<i16>().collect::<std::result::Result<_, _>>()?;
+    println!(
+        "Loaded {} ({}Hz, {:.2}s)",
+        wav_path.display(),
+        spec.sample_rate,
+        samples.len() as f64 / spec.sample_rate as f64
+    );
+
+    let rec = SenseVoiceRecognizer::load(&model_dir, "auto", 4)?;
+    let t0 = std::time::Instant::now();
+    let text = rec.transcribe(spec.sample_rate, &samples)?;
+    println!("Result ({}ms): {text}", t0.elapsed().as_millis());
+    Ok(())
 }
 
 async fn cmd_probe_modes() -> Result<()> {
@@ -103,7 +159,11 @@ async fn cmd_probe_modes() -> Result<()> {
         let mut stopped_early = false;
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
-                Ok(Some(AtvvEvent::AudioStart { stream_id, sample_rate, .. })) => {
+                Ok(Some(AtvvEvent::AudioStart {
+                    stream_id,
+                    sample_rate,
+                    ..
+                })) => {
                     println!("  [OK] AUDIO_START (sid={stream_id}, {sample_rate}Hz)");
                 }
                 Ok(Some(AtvvEvent::AudioFrame { samples, .. })) => {
@@ -202,8 +262,11 @@ async fn cmd_voice(
     let mut stop_deadline: Option<tokio::time::Instant> = None;
     if let Some(secs) = force_open_secs {
         let ctrl = controller.clone();
-        stop_deadline =
-            Some(tokio::time::Instant::now() + Duration::from_secs(secs) + Duration::from_millis(1200));
+        stop_deadline = Some(
+            tokio::time::Instant::now()
+                + Duration::from_secs(secs)
+                + Duration::from_millis(1200),
+        );
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             println!("Sending MIC_OPEN for {secs}s...");
@@ -410,6 +473,9 @@ async fn cmd_run(config_path: Option<PathBuf>, no_mic: bool, no_grab: bool) -> R
                     }
                     EngineEvent::MicStateChanged { active } => {
                         println!("[MIC   ] {}", if active { "ACTIVE (streaming to PipeWire)" } else { "IDLE (silence)" });
+                    }
+                    EngineEvent::TranscriptionCompleted(text) => {
+                        println!("[ASR   ] Committed: \"{text}\"");
                     }
                     EngineEvent::Error(msg) => {
                         eprintln!("[ERROR ] {msg}");

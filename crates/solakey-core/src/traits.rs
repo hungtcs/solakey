@@ -29,6 +29,17 @@ pub trait AudioConsumer: Send + Sync {
     fn on_stream_stop(&self);
 }
 
+/// Injects recognized UTF-8 text into the currently focused application using
+/// native OS input method protocols (Linux GNOME: IBus, future: Fcitx5 / macOS).
+pub trait TextInjector: Send + Sync {
+    fn commit_text(&self, text: &str) -> Result<()>;
+}
+
+/// Pluggable speech-to-text recognizer (local SenseVoice / Whisper, or future cloud APIs).
+pub trait SpeechRecognizer: Send + Sync {
+    fn transcribe(&self, sample_rate: u32, pcm_i16: &[i16]) -> Result<String>;
+}
+
 /// A no-op `KeyEmitter` useful for tests and dry-run modes.
 #[derive(Debug, Default)]
 pub struct NullKeyEmitter;

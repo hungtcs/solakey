@@ -20,6 +20,7 @@ pub const ACTION_KIND_LABELS: &[&str] = &[
     "按住快捷键 (Hold)",
     "按住开麦 (Voice Hold)",
     "切换开麦 (Voice Toggle)",
+    "本地语音输入 (Voice Dictate)",
     "切换方案 (Switch Profile)",
     "启动应用 (Launch App)",
     "运行命令 (Shell)",
@@ -32,9 +33,10 @@ pub fn action_to_kind_index(action: &Action) -> u32 {
         Action::HoldKey { .. } => 2,
         Action::VoiceHold { .. } => 3,
         Action::VoiceToggle => 4,
-        Action::SwitchProfile => 5,
-        Action::LaunchApp { .. } => 6,
-        Action::RunCommand { .. } => 7,
+        Action::VoiceDictate => 5,
+        Action::SwitchProfile => 6,
+        Action::LaunchApp { .. } => 7,
+        Action::RunCommand { .. } => 8,
     }
 }
 
@@ -48,12 +50,13 @@ pub fn default_action_for_kind(idx: u32) -> Action {
         },
         3 => Action::VoiceHold { also_hold: None },
         4 => Action::VoiceToggle,
-        5 => Action::SwitchProfile,
-        6 => Action::LaunchApp {
+        5 => Action::VoiceDictate,
+        6 => Action::SwitchProfile,
+        7 => Action::LaunchApp {
             app_id: String::new(),
             display_name: String::new(),
         },
-        7 => Action::RunCommand {
+        8 => Action::RunCommand {
             program: "notify-send".into(),
             args: vec!["SolaKey".into(), "Triggered".into()],
         },
@@ -71,6 +74,7 @@ pub fn format_action_summary(action: &Action) -> String {
             also_hold: Some(combo),
         } => format!("开麦 + {combo}"),
         Action::VoiceToggle => "切换开麦".into(),
+        Action::VoiceDictate => "本地语音输入".into(),
         Action::SwitchProfile => "切换方案".into(),
         Action::LaunchApp {
             app_id,

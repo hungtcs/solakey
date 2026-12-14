@@ -97,6 +97,33 @@ impl Default for AudioConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AsrConfig {
+    /// Enable local offline speech recognition (SenseVoice via sherpa-onnx).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional custom path to SenseVoice model directory (auto-discovers ~/.local/share/solakey/models/* if omitted).
+    #[serde(default)]
+    pub model_dir: Option<String>,
+    /// Recognition language ("auto", "zh", "en", "ja", "ko", "yue").
+    #[serde(default = "default_asr_language")]
+    pub language: String,
+    /// CPU threads used for ONNX inference.
+    #[serde(default = "default_asr_threads")]
+    pub num_threads: usize,
+}
+
+impl Default for AsrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model_dir: None,
+            language: default_asr_language(),
+            num_threads: default_asr_threads(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_profile_name")]
     pub active_profile: String,
@@ -104,6 +131,8 @@ pub struct AppConfig {
     pub device: DeviceConfig,
     #[serde(default)]
     pub audio: AudioConfig,
+    #[serde(default)]
+    pub asr: AsrConfig,
     #[serde(default)]
     pub profiles: Vec<Profile>,
 }
@@ -119,6 +148,12 @@ fn default_mic_name() -> String {
 }
 fn default_sample_rate() -> u32 {
     16_000
+}
+fn default_asr_language() -> String {
+    "auto".into()
+}
+fn default_asr_threads() -> usize {
+    4
 }
 fn default_profile_name() -> String {
     "Vibe Coding".into()
@@ -256,6 +291,7 @@ impl Default for AppConfig {
             active_profile: "Vibe Coding".into(),
             device: DeviceConfig::default(),
             audio: AudioConfig::default(),
+            asr: AsrConfig::default(),
             profiles: vec![vibe, media],
         }
     }

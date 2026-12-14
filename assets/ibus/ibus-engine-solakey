@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Minimal IBus Engine for SolaKey voice text commitment on GNOME Wayland.
+
+Dynamically registers the `solakey` IBus engine with the running ibus-daemon
+(no sudo or ibus restart required) and listens on `$XDG_RUNTIME_DIR/solakey-ibus.sock`
+for newline-delimited JSON commands:
+  {"op": "commit", "text": "..."}
+  {"op": "preedit", "text": "..."}
+  {"op": "clear"}
+
+On `commit`, automatically remembers the current global IBus engine (e.g. `rime`),
+switches to `solakey`, commits UTF-8 via native `IBus.Engine.commit_text()`,
+and restores the previous engine immediately afterward.
+"""
+
+import json
+import logging
+import os
+import signal
+import socket
+import sys
+import threading
+
+import gi
+
+gi.require_version("IBus", "1.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import GLib, GObject, IBus  # noqa: E402
+
+logging.basicConfig(
+    filename="/tmp/solakey-ibus.log",
+    level=logging.INFO,
+    format="%(asctime)s %(message)s",
+)
+
+ENGINE_NAME = "solakey"
+COMPONENT_NAME = "io.github.hungtcs.SolaKey.IBus"
+SOCK_PATH = os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "solakey-ibus.sock"
+)
+
+_bus = None
+_active_engine = None
+_pending_commits = []
+_restore_engine_name = None
+_lock = threading.Lock()
+
+
+def _schedule_restore():
+    global _restore_engine_name
+    with _lock:
+        target = _restore_engine_name
+        _restore_engine_name = None
+    if target and target != ENGINE_NAME and _bus is not None:
+        def _do_restore():
+            try:
+                logging.info("Restoring engine async -> %s", target)
+                _bus.set_global_engine_async(target, -1, None, None, None)
+            except Exception as e:
+                logging.warning("restore failed: %s", e)
+            return False
+
+        GLib.timeout_add(35, _do_restore)
+
+
+class SolaKeyEngine(IBus.Engine):
+    __gtype_name__ = "SolaKeyEngine"
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
+    def _flush_pending(self):
+        global _active_engine
+        with _lock:
+            _active_engine = self
+            pending = list(_pending_commits)
+            _pending_commits.clear()
+        if pending:
+            for text in pending:
+                self.commit_utf8(text)
+            _schedule_restore()
+
+    def do_enable(self):
+        logging.info("do_enable fired")
+        self._flush_pending()
+
+    def do_focus_in(self):
+        logging.info("do_focus_in fired")
+        self._flush_pending()
+
+    def do_disable(self):
+        global _active_engine
+        logging.info("do_disable fired")
+        self.hide_preedit_text()
+        with _lock:
+            if _active_engine is self:
+                _active_engine = None
+
+    def do_process_key_event(self, keyval, keycode, state):
+        # Pass all regular keyboard events straight through
+        return False
+
+    def commit_utf8(self, text: str):
+        logging.info("commit_utf8: %r", text)
+        self.hide_preedit_text()
+        if text:
+            self.commit_text(IBus.Text.new_from_string(text))
+
+    def show_preedit(self, text: str):
+        if text:
+            t = IBus.Text.new_from_string(text)
+            self.update_preedit_text(t, len(text), True)
+        else:
+            self.hide_preedit_text()
+
+
+def _dispatch_ipc(cmd: dict):
+    global _restore_engine_name
+    op = cmd.get("op")
+    text = cmd.get("text", "")
+
+    if op == "commit" and text:
+        logging.info("IPC commit received: %r (active_engine=%s)", text, _active_engine is not None)
+        with _lock:
+            eng = _active_engine
+            if eng is not None:
+                eng.commit_utf8(text)
+                should_switch = False
+            else:
+                _pending_commits.append(text)
+                should_switch = True
+
+        if should_switch and _bus is not None:
+            # Query current engine and switch asynchronously so we NEVER deadlock the GLib main loop!
+            def _on_get_engine(_bus_obj, res):
+                global _restore_engine_name
+                prev_name = None
+                try:
+                    cur = _bus.get_global_engine_async_finish(res)
+                    prev_name = cur.get_name() if cur is not None else None
+                except Exception:
+                    prev_name = None
+
+                with _lock:
+                    if prev_name and prev_name != ENGINE_NAME:
+                        _restore_engine_name = prev_name
+                    else:
+                        _restore_engine_name = "xkb:us::eng"
+
+                logging.info("Switching engine async -> %s (prev=%s)", ENGINE_NAME, prev_name)
+                _bus.set_global_engine_async(ENGINE_NAME, -1, None, None, None)
+
+            _bus.get_global_engine_async(-1, None, _on_get_engine)
+
+            # Fallback timer in case engine was already active/enabled and do_enable didn't re-fire
+            def _fallback_flush():
+                with _lock:
+                    e = _active_engine
+                    pending = list(_pending_commits)
+                    if e is not None and pending:
+                        _pending_commits.clear()
+                    else:
+                        e = None
+                if e is not None:
+                    for t in pending:
+                        e.commit_utf8(t)
+                    _schedule_restore()
+                return False
+
+            GLib.timeout_add(80, _fallback_flush)
+
+    elif op == "preedit":
+        with _lock:
+            eng = _active_engine
+        if eng is not None:
+            eng.show_preedit(text)
+    elif op == "clear":
+        with _lock:
+            eng = _active_engine
+        if eng is not None:
+            eng.hide_preedit_text()
+
+    return False
+
+
+def _ipc_server_loop(sock: socket.socket):
+    while True:
+        try:
+            conn, _ = sock.accept()
+        except OSError:
+            break
+        with conn:
+            data = b""
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            for line in data.decode("utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    cmd = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                GLib.idle_add(_dispatch_ipc, cmd)
+            try:
+                conn.sendall(b"OK\n")
+            except OSError:
+                pass
+
+
+def main():
+    global _bus
+    IBus.init()
+    _bus = IBus.Bus()
+    if not _bus.is_connected():
+        print("ERROR: Cannot connect to ibus-daemon", file=sys.stderr)
+        sys.exit(1)
+
+    factory = IBus.Factory.new(_bus.get_connection())
+    factory.add_engine(ENGINE_NAME, GObject.type_from_name("SolaKeyEngine"))
+
+    exec_by_ibus = "--ibus" in sys.argv
+    if exec_by_ibus:
+        _bus.request_name(COMPONENT_NAME, 0)
+    else:
+        component = IBus.Component.new(
+            COMPONENT_NAME,
+            "SolaKey Voice Input Engine",
+            "0.1.0",
+            "MIT",
+            "hungtcs",
+            "https://github.com/hungtcs/solakey",
+            "",
+            "solakey",
+        )
+        engine_desc = IBus.EngineDesc.new(
+            ENGINE_NAME,
+            "SolaKey Voice",
+            "SolaKey standard IBus voice commit engine",
+            "other",
+            "MIT",
+            "hungtcs",
+            "audio-input-microphone-symbolic",
+            "default",
+        )
+        component.add_engine(engine_desc)
+        _bus.register_component(component)
+
+    if os.path.exists(SOCK_PATH):
+        os.unlink(SOCK_PATH)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK_PATH)
+    os.chmod(SOCK_PATH, 0o600)
+    srv.listen(8)
+
+    t = threading.Thread(target=_ipc_server_loop, args=(srv,), daemon=True)
+    t.start()
+
+    mainloop = GLib.MainLoop()
+
+    def _quit(*_args):
+        mainloop.quit()
+
+    signal.signal(signal.SIGINT, _quit)
+    signal.signal(signal.SIGTERM, _quit)
+    _bus.connect("disconnected", lambda *_: mainloop.quit())
+
+    print(f"ibus-engine-solakey ready (socket={SOCK_PATH})", flush=True)
+    try:
+        mainloop.run()
+    finally:
+        srv.close()
+        if os.path.exists(SOCK_PATH):
+            os.unlink(SOCK_PATH)
+
+
+if __name__ == "__main__":
+    main()

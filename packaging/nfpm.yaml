@@ -36,6 +36,16 @@ contents:
     file_info:
       mode: 0644
 
+  - src: "assets/ibus/ibus-engine-solakey"
+    dst: "/usr/libexec/ibus-engine-solakey"
+    file_info:
+      mode: 0755
+
+  - src: "assets/ibus/solakey.xml"
+    dst: "/usr/share/ibus/component/solakey.xml"
+    file_info:
+      mode: 0644
+
 scripts:
   postinstall: "packaging/scripts/postinstall.sh"
   postremove: "packaging/scripts/postremove.sh"

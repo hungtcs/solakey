@@ -20,6 +20,8 @@ pub enum Action {
     },
     /// Toggle the remote microphone open/closed on each click.
     VoiceToggle,
+    /// Hold to record speech, transcribe locally (SenseVoice), and commit via native input method (IBus).
+    VoiceDictate,
     /// Switch to the next mapping profile.
     SwitchProfile,
     /// Launch a desktop application (Linux: `.desktop` ID, macOS: bundle ID / app path).

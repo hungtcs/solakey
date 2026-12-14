@@ -326,6 +326,9 @@ fn main() -> anyhow::Result<()> {
                             EngineEvent::AudioLevelUpdated(level) => {
                                 det_p.update_audio_level(level);
                             }
+                            EngineEvent::TranscriptionCompleted(text) => {
+                                info!("Voice dictation committed: {text}");
+                            }
                             EngineEvent::Error(msg) => {
                                 error!("Engine error: {msg}");
                             }

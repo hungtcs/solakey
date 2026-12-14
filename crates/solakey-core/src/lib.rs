@@ -1,3 +1,4 @@
+pub mod asr;
 pub mod audio;
 pub mod domain;
 pub mod engine;

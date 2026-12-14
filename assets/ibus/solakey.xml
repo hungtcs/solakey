@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+  <name>io.github.hungtcs.SolaKey.IBus</name>
+  <description>SolaKey Voice Input Engine</description>
+  <exec>/usr/libexec/ibus-engine-solakey --ibus</exec>
+  <version>0.1.0</version>
+  <author>hungtcs</author>
+  <license>MIT</license>
+  <homepage>https://github.com/hungtcs/solakey</homepage>
+  <textdomain>solakey</textdomain>
+  <engines>
+    <engine>
+      <name>solakey</name>
+      <language>other</language>
+      <license>MIT</license>
+      <author>hungtcs</author>
+      <icon>audio-input-microphone-symbolic</icon>
+      <layout>default</layout>
+      <longname>SolaKey Voice</longname>
+      <description>SolaKey standard IBus voice commit engine</description>
+      <rank>0</rank>
+    </engine>
+  </engines>
+</component>

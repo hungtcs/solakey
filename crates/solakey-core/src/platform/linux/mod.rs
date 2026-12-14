@@ -1,5 +1,6 @@
 pub mod atvv_bluez;
 pub mod evdev_input;
+pub mod ibus_injector;
 pub mod pipewire_mic;
 pub mod uinput_emitter;
 
@@ -13,16 +14,20 @@ use bluer::Address;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::asr::SenseVoiceRecognizer;
 use crate::audio::AudioPipeline;
 use crate::domain::{AppConfig, ButtonInputEvent};
 use crate::engine::{
     EngineHandle, EngineRuntimeInputs, InputTransportMessage, MicTransportControl,
     VoiceTransportMessage, spawn_engine,
 };
-use crate::traits::{KeyEmitter, NullKeyEmitter, NullVirtualMicSink, VirtualMicSink};
+use crate::traits::{
+    KeyEmitter, NullKeyEmitter, NullVirtualMicSink, SpeechRecognizer, TextInjector, VirtualMicSink,
+};
 
 use self::atvv_bluez::{AtvvController, BluezAtvvClient};
 use self::evdev_input::{discover_bluetooth_inputs, map_evdev_key, open_device};
+use self::ibus_injector::IbusTextInjector;
 use self::pipewire_mic::PipeWireVirtualMic;
 use self::uinput_emitter::UinputKeyEmitter;
 
@@ -152,6 +157,48 @@ pub async fn start_linux_engine(config: AppConfig) -> Result<LinuxEngineSession>
         shutdown_rx,
     );
 
+    // 5. Local offline SenseVoice ASR recognizer (optional, auto-discovered if installed)
+    let recognizer: Option<Arc<dyn SpeechRecognizer>> = if config.asr.enabled {
+        let model_dir = config
+            .asr
+            .model_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(SenseVoiceRecognizer::discover_default_model_dir);
+        match model_dir {
+            Some(dir) => match SenseVoiceRecognizer::load(
+                &dir,
+                &config.asr.language,
+                config.asr.num_threads,
+            ) {
+                Ok(r) => Some(Arc::new(r)),
+                Err(e) => {
+                    warn!("Failed to load SenseVoice model from {}: {e}", dir.display());
+                    None
+                }
+            },
+            None => {
+                info!("No local SenseVoice model found under ~/.local/share/solakey/models; VoiceDictate disabled until downloaded");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // 6. Native IBus text injector for VoiceDictate
+    let text_injector: Option<Arc<dyn TextInjector>> = if recognizer.is_some() {
+        match IbusTextInjector::start_or_connect() {
+            Ok(inj) => Some(Arc::new(inj)),
+            Err(e) => {
+                warn!("IBus text injector unavailable ({e}); VoiceDictate will not commit text");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mic_control: Arc<dyn MicTransportControl> = shared_mic;
     let handle = spawn_engine(EngineRuntimeInputs {
         config,
@@ -159,6 +206,8 @@ pub async fn start_linux_engine(config: AppConfig) -> Result<LinuxEngineSession>
         key_emitter,
         audio_pipeline,
         mic_control: Some(mic_control),
+        recognizer,
+        text_injector,
         input_rx,
         voice_rx,
     });

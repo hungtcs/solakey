@@ -14,6 +14,8 @@ pub enum RemapEffect {
     OpenMic,
     CloseMic,
     ToggleMic,
+    StartDictation,
+    StopDictation,
     SwitchProfile,
     LaunchApp { app_id: String, display_name: String },
     RunCommand { program: String, args: Vec<String> },
@@ -23,6 +25,7 @@ pub enum RemapEffect {
 enum ActiveHold {
     Key(KeyCombo),
     Voice { also_hold: Option<KeyCombo> },
+    Dictate,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +86,10 @@ impl ButtonRemapper {
                     also_hold: also_hold.clone(),
                 });
             }
+            Action::VoiceDictate => {
+                effects.push(RemapEffect::StartDictation);
+                hold = Some(ActiveHold::Dictate);
+            }
             _ if binding.long_press.is_none() => {
                 // No long-press configured -> fire click action immediately for zero latency!
                 Self::push_instant_action(&binding.click, &mut effects);
@@ -124,6 +131,9 @@ impl ButtonRemapper {
                         effects.push(RemapEffect::ReleaseKey(combo));
                     }
                     effects.push(RemapEffect::CloseMic);
+                }
+                ActiveHold::Dictate => {
+                    effects.push(RemapEffect::StopDictation);
                 }
             }
             return effects;
@@ -185,6 +195,9 @@ impl ButtonRemapper {
                         }
                         effects.push(RemapEffect::CloseMic);
                     }
+                    ActiveHold::Dictate => {
+                        effects.push(RemapEffect::StopDictation);
+                    }
                 }
             }
         }
@@ -198,6 +211,7 @@ impl ButtonRemapper {
             Action::HoldKey { combo } => effects.push(RemapEffect::TapKey(combo.clone())),
             Action::VoiceHold { .. } => effects.push(RemapEffect::ToggleMic),
             Action::VoiceToggle => effects.push(RemapEffect::ToggleMic),
+            Action::VoiceDictate => effects.push(RemapEffect::StartDictation),
             Action::SwitchProfile => effects.push(RemapEffect::SwitchProfile),
             Action::LaunchApp {
                 app_id,

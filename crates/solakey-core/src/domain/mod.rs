@@ -5,7 +5,7 @@ pub mod key;
 
 pub use action::{Action, ButtonBinding};
 pub use button::{ButtonInputEvent, RemoteButton};
-pub use config::{AppConfig, AudioConfig, DeviceConfig, Profile};
+pub use config::{AppConfig, AsrConfig, AudioConfig, DeviceConfig, Profile};
 pub use key::{KeyCombo, LogicalKey};
 
 /// High-level device metadata exposed to UIs / frontends.
@@ -61,6 +61,7 @@ pub enum EngineEvent {
         active: bool,
     },
     AudioLevelUpdated(AudioLevel),
+    TranscriptionCompleted(String),
     Error(String),
 }
 

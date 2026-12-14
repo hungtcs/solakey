@@ -20,7 +20,7 @@ use crate::domain::{
     KeyCombo, RemoteButton, RemoteDeviceInfo,
 };
 use crate::remap::{ButtonRemapper, RemapEffect};
-use crate::traits::KeyEmitter;
+use crate::traits::{KeyEmitter, SpeechRecognizer, TextInjector};
 
 /// Trait abstracting host-side microphone open/close/extend commands (e.g. BLE ATVV TX).
 pub trait MicTransportControl: Send + Sync {
@@ -91,6 +91,8 @@ pub struct EngineRuntimeInputs {
     pub key_emitter: Arc<dyn KeyEmitter>,
     pub audio_pipeline: AudioPipeline,
     pub mic_control: Option<Arc<dyn MicTransportControl>>,
+    pub recognizer: Option<Arc<dyn SpeechRecognizer>>,
+    pub text_injector: Option<Arc<dyn TextInjector>>,
     pub input_rx: mpsc::Receiver<InputTransportMessage>,
     pub voice_rx: mpsc::Receiver<VoiceTransportMessage>,
 }
@@ -103,6 +105,8 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
         key_emitter,
         audio_pipeline,
         mic_control,
+        recognizer,
+        text_injector,
         mut input_rx,
         mut voice_rx,
     } = inputs;
@@ -136,6 +140,9 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
         let mut mic_toggled_on = false;
         let mut toggle_reopen_budget: u8 = 0;
         let mut expecting_host_audio_start: Option<Instant> = None;
+        let mut dictating = false;
+        let mut dictation_pcm: Vec<i16> = Vec::new();
+        let mut dictation_sr: u32 = 16_000;
         let mut voice_companion_hold: Option<KeyCombo> = None;
         let mut tick_interval = tokio::time::interval(Duration::from_millis(30));
         let mut keepalive_interval = tokio::time::interval(Duration::from_secs(12));
@@ -188,9 +195,14 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                         &key_emitter,
                                         &mic_control,
                                         &audio_pipeline,
+                                        &recognizer,
+                                        &text_injector,
                                         &mut mic_active,
                                         &mut mic_toggled_on,
                                         &mut expecting_host_audio_start,
+                                        &mut dictating,
+                                        &mut dictation_pcm,
+                                        dictation_sr,
                                         &mut remapper,
                                         &config,
                                         &snapshot,
@@ -212,9 +224,14 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                 &key_emitter,
                                 &mic_control,
                                 &audio_pipeline,
+                                &recognizer,
+                                &text_injector,
                                 &mut mic_active,
                                 &mut mic_toggled_on,
                                 &mut expecting_host_audio_start,
+                                &mut dictating,
+                                &mut dictation_pcm,
+                                dictation_sr,
                                 &mut remapper,
                                 &config,
                                 &snapshot,
@@ -295,6 +312,7 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                     Some(RemapEffect::TapKey(combo))
                                                 }
                                                 Action::VoiceToggle => Some(RemapEffect::ToggleMic),
+                                                Action::VoiceDictate => Some(RemapEffect::StartDictation),
                                                 Action::SwitchProfile => Some(RemapEffect::SwitchProfile),
                                                 Action::LaunchApp { app_id, display_name } => {
                                                     Some(RemapEffect::LaunchApp { app_id, display_name })
@@ -314,9 +332,14 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                     &key_emitter,
                                                     &mic_control,
                                                     &audio_pipeline,
+                                                    &recognizer,
+                                                    &text_injector,
                                                     &mut mic_active,
                                                     &mut mic_toggled_on,
                                                     &mut expecting_host_audio_start,
+                                                    &mut dictating,
+                                                    &mut dictation_pcm,
+                                                    dictation_sr,
                                                     &mut remapper,
                                                     &config,
                                                     &snapshot,
@@ -390,6 +413,17 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                     let _ = event_tx.send(EngineEvent::MicStateChanged { active: true });
                                                 }
                                             }
+                                            Action::VoiceDictate => {
+                                                mic_toggled_on = false;
+                                                toggle_reopen_budget = 0;
+                                                mic_active = true;
+                                                dictating = true;
+                                                dictation_sr = sample_rate;
+                                                dictation_pcm.clear();
+                                                snapshot.write().unwrap().mic_active = true;
+                                                audio_pipeline.on_stream_start(sample_rate);
+                                                let _ = event_tx.send(EngineEvent::MicStateChanged { active: true });
+                                            }
                                             other => {
                                                 // Voice button remapped to a non-mic action:
                                                 // immediately close the hardware mic and execute the remapped action!
@@ -408,7 +442,9 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                     Action::RunCommand { program, args } => {
                                                         Some(RemapEffect::RunCommand { program, args })
                                                     }
-                                                    Action::VoiceHold { .. } | Action::VoiceToggle => unreachable!(),
+                                                    Action::VoiceHold { .. }
+                                                    | Action::VoiceToggle
+                                                    | Action::VoiceDictate => unreachable!(),
                                                 };
                                                 if let Some(eff) = eff {
                                                     execute_effect(
@@ -417,9 +453,14 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                                         &key_emitter,
                                                         &mic_control,
                                                         &audio_pipeline,
+                                                        &recognizer,
+                                                        &text_injector,
                                                         &mut mic_active,
                                                         &mut mic_toggled_on,
                                                         &mut expecting_host_audio_start,
+                                                        &mut dictating,
+                                                        &mut dictation_pcm,
+                                                        dictation_sr,
                                                         &mut remapper,
                                                         &config,
                                                         &snapshot,
@@ -429,8 +470,11 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                             }
                                         }
                                     } else {
-                                        // Host-initiated MIC_OPEN (from ToggleMic reopen, Mute button, or UI Test Mic)
+                                        // Host-initiated MIC_OPEN (from ToggleMic reopen, Dictation button, Mute button, or UI Test Mic)
                                         mic_active = true;
+                                        if dictating {
+                                            dictation_sr = sample_rate;
+                                        }
                                         snapshot.write().unwrap().mic_active = true;
                                         audio_pipeline.on_stream_start(sample_rate);
                                         let _ = event_tx.send(EngineEvent::MicStateChanged { active: true });
@@ -438,6 +482,9 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                 }
                                 AtvvEvent::AudioFrame { samples, .. } => {
                                     if mic_active {
+                                        if dictating {
+                                            dictation_pcm.extend_from_slice(&samples);
+                                        }
                                         let level = audio_pipeline.on_audio_frame(&samples);
                                         snapshot.write().unwrap().last_audio_level = level;
                                         let _ = event_tx.send(EngineEvent::AudioLevelUpdated(level));
@@ -451,6 +498,17 @@ pub fn spawn_engine(inputs: EngineRuntimeInputs) -> EngineHandle {
                                         button: RemoteButton::Voice,
                                         pressed: false,
                                     });
+                                    if dictating {
+                                        dictating = false;
+                                        let pcm = std::mem::take(&mut dictation_pcm);
+                                        spawn_transcription_and_commit(
+                                            pcm,
+                                            dictation_sr,
+                                            recognizer.clone(),
+                                            text_injector.clone(),
+                                            event_tx.clone(),
+                                        );
+                                    }
                                     // At most 1 automatic reopen when Voice button release cuts off a newly toggled-on stream.
                                     if mic_toggled_on && toggle_reopen_budget > 0 {
                                         toggle_reopen_budget -= 1;
@@ -613,6 +671,45 @@ async fn set_mic_state(
     }
 }
 
+fn spawn_transcription_and_commit(
+    pcm: Vec<i16>,
+    sample_rate: u32,
+    recognizer: Option<Arc<dyn SpeechRecognizer>>,
+    text_injector: Option<Arc<dyn TextInjector>>,
+    event_tx: broadcast::Sender<EngineEvent>,
+) {
+    // Ignore very short accidental clicks (< 150ms)
+    if pcm.len() < (sample_rate as usize / 7) {
+        debug!("Dictation clip too short ({} samples), skipping ASR", pcm.len());
+        return;
+    }
+    let Some(rec) = recognizer else {
+        warn!("VoiceDictate triggered but no local SpeechRecognizer is loaded");
+        let _ = event_tx.send(EngineEvent::Error(
+            "本地语音模型未加载，请先下载 SenseVoice 模型".into(),
+        ));
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        match rec.transcribe(sample_rate, &pcm) {
+            Ok(text) if !text.is_empty() => {
+                if let Some(inj) = text_injector {
+                    if let Err(e) = inj.commit_text(&text) {
+                        warn!("TextInjector::commit_text failed: {e}");
+                        let _ = event_tx.send(EngineEvent::Error(format!("输入法上屏失败: {e}")));
+                    }
+                }
+                let _ = event_tx.send(EngineEvent::TranscriptionCompleted(text));
+            }
+            Ok(_) => debug!("ASR returned empty transcription"),
+            Err(e) => {
+                warn!("ASR transcription failed: {e}");
+                let _ = event_tx.send(EngineEvent::Error(format!("语音识别失败: {e}")));
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_effect(
     button: RemoteButton,
@@ -620,9 +717,14 @@ async fn execute_effect(
     key_emitter: &Arc<dyn KeyEmitter>,
     mic_control: &Option<Arc<dyn MicTransportControl>>,
     audio_pipeline: &AudioPipeline,
+    recognizer: &Option<Arc<dyn SpeechRecognizer>>,
+    text_injector: &Option<Arc<dyn TextInjector>>,
     mic_active: &mut bool,
     mic_toggled_on: &mut bool,
     expecting_host_audio_start: &mut Option<Instant>,
+    dictating: &mut bool,
+    dictation_pcm: &mut Vec<i16>,
+    dictation_sr: u32,
     remapper: &mut ButtonRemapper,
     config: &Arc<RwLock<AppConfig>>,
     snapshot: &Arc<RwLock<EngineSnapshot>>,
@@ -635,6 +737,8 @@ async fn execute_effect(
         RemapEffect::OpenMic => "Open Mic".into(),
         RemapEffect::CloseMic => "Close Mic".into(),
         RemapEffect::ToggleMic => "Toggle Mic".into(),
+        RemapEffect::StartDictation => "Start Voice Dictation".into(),
+        RemapEffect::StopDictation => "Stop Voice Dictation".into(),
         RemapEffect::SwitchProfile => "Switch Profile".into(),
         RemapEffect::LaunchApp {
             app_id,
@@ -705,6 +809,42 @@ async fn execute_effect(
                 snapshot,
                 event_tx,
             ).await;
+        }
+        RemapEffect::StartDictation => {
+            *dictating = true;
+            dictation_pcm.clear();
+            set_mic_state(
+                true,
+                mic_control,
+                audio_pipeline,
+                mic_active,
+                expecting_host_audio_start,
+                snapshot,
+                event_tx,
+            ).await;
+        }
+        RemapEffect::StopDictation => {
+            let was_dictating = *dictating;
+            *dictating = false;
+            set_mic_state(
+                false,
+                mic_control,
+                audio_pipeline,
+                mic_active,
+                expecting_host_audio_start,
+                snapshot,
+                event_tx,
+            ).await;
+            if was_dictating {
+                let pcm = std::mem::take(dictation_pcm);
+                spawn_transcription_and_commit(
+                    pcm,
+                    dictation_sr,
+                    recognizer.clone(),
+                    text_injector.clone(),
+                    event_tx.clone(),
+                );
+            }
         }
         RemapEffect::SwitchProfile => {
             release_held_effects(remapper, key_emitter, mic_control, mic_active).await;
@@ -810,6 +950,8 @@ mod tests {
             key_emitter: Arc::new(MockKeyEmitter::default()),
             audio_pipeline: AudioPipeline::new(Arc::new(NullVirtualMicSink { sample_rate: 16000 })),
             mic_control: Some(mock_mic.clone()),
+            recognizer: None,
+            text_injector: None,
             input_rx: in_rx,
             voice_rx,
         });
@@ -895,6 +1037,8 @@ mod tests {
             key_emitter: mock_keys.clone(),
             audio_pipeline: AudioPipeline::new(Arc::new(NullVirtualMicSink { sample_rate: 16000 })),
             mic_control: Some(mock_mic.clone()),
+            recognizer: None,
+            text_injector: None,
             input_rx: in_rx,
             voice_rx,
         });
