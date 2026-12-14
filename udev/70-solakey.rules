@@ -1,0 +1,3 @@
+# Must be numbered < 73 so 73-seat-late.rules applies the uaccess ACL.
+KERNEL=="uinput", MODE="0660", GROUP="input", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Chromecast Remote", TAG+="uaccess"

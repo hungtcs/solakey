@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/solakey-core",
+    "crates/solakey-probe",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["hungtcs"]
+
+[workspace.dependencies]
+anyhow = "1"
+bluer = { version = "0.17", features = ["bluetoothd"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+evdev = { version = "0.13", features = ["tokio"] }
+futures = "0.3"
+hound = "3.5"
+pipewire = "0.9"
+ringbuf = "0.4"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = "1"
